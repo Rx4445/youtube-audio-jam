@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "YouTube Audio Jam",
+  "version": "1.0",
+  "description": "Modulate pitch, speed, and listen together on YouTube.",
+  "permissions": [
+    "tabCapture",
+    "activeTab",
+    "offscreen",
+    "scripting"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html"
+  }
+}
