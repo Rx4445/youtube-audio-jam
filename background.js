@@ -1,60 +1,75 @@
+// Track tabs that currently have active audio capture to prevent duplicate errors
 const capturedTabs = new Set();
 
+// Handle messages from popup or offscreen
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (message.type === 'CHECK_CAPTURE_STATUS') {
-    sendResponse({ isCaptured: capturedTabs.has(message.tabId) });
-    return true;
-  }
-
   if (message.type === 'START_CAPTURE') {
-    if (capturedTabs.has(message.tabId)) {
-      sendResponse({ status: 'already_captured' });
-      return true;
+    const tabId = message.tabId;
+
+    if (capturedTabs.has(tabId)) {
+      console.warn(`Tab ${tabId} is already captured.`);
+      sendResponse({ success: false, reason: 'already_captured' });
+      return;
     }
 
-    (async () => {
-      const existingContexts = await chrome.runtime.getContexts({
-        contextTypes: ['OFFSCREEN_DOCUMENT']
-      });
-
-      if (existingContexts.length === 0) {
-        await chrome.offscreen.createDocument({
-          url: 'offscreen.html',
-          reasons: ['USER_MEDIA'],
-          justification: 'Process tab audio with Web Audio API'
-        });
+    // Initiate tab capture
+    chrome.tabCapture.getMediaStreamId({ targetTabId: tabId }, async (streamId) => {
+      if (chrome.runtime.lastError || !streamId) {
+        console.error('Failed to get media stream ID:', chrome.runtime.lastError);
+        sendResponse({ success: false, error: chrome.runtime.lastError.message });
+        return;
       }
 
-      chrome.tabCapture.getMediaStreamId({ targetTabId: message.tabId }, (streamId) => {
-        const err = chrome.runtime.lastError;
-        if (err) {
-          console.log('Capture error bypassed:', err.message);
-          sendResponse({ status: 'error' });
-          return;
-        }
+      try {
+        await ensureOffscreenDocument();
+        capturedTabs.add(tabId);
 
-        if (streamId) {
-          capturedTabs.add(message.tabId);
-          chrome.runtime.sendMessage({
-            type: 'INIT_AUDIO',
-            streamId: streamId
-          });
-          sendResponse({ status: 'started' });
-        }
-      });
-    })();
+        // Send the stream ID to the offscreen document
+        chrome.runtime.sendMessage({
+          type: 'INIT_AUDIO',
+          streamId: streamId,
+          tabId: tabId
+        });
 
-    return true;
+        sendResponse({ success: true });
+      } catch (err) {
+        console.error('Error setting up offscreen audio pipeline:', err);
+        sendResponse({ success: false, error: err.message });
+      }
+    });
+
+    return true; 
   }
 
+  if (message.type === 'CHECK_CAPTURE_STATUS') {
+    const isCaptured = capturedTabs.has(message.tabId);
+    sendResponse({ isCaptured: isCaptured });
+  }
+
+  // Explicitly broadcast pitch changes to all extension contexts (including offscreen)
   if (message.type === 'SET_PITCH') {
-    chrome.runtime.sendMessage(message);
-    sendResponse({ status: 'pitch_sent' });
-    return true;
+    chrome.runtime.sendMessage(message).catch(() => {
+      // Catch error if no listener is ready yet
+    });
   }
 });
 
-// Clear tab status when closed
+async function ensureOffscreenDocument() {
+  const existingContexts = await chrome.runtime.getContexts({
+    contextTypes: ['OFFSCREEN_DOCUMENT']
+  });
+
+  if (existingContexts.length > 0) {
+    return;
+  }
+
+  await chrome.offscreen.createDocument({
+    url: 'offscreen.html',
+    reasons: ['USER_MEDIA'],
+    justification: 'Captures and applies real-time pitch/speed modifications to tab audio.'
+  });
+}
+
 chrome.tabs.onRemoved.addListener((tabId) => {
   capturedTabs.delete(tabId);
 });
