@@ -1,0 +1,53 @@
+name: Build iOS IPA
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'ios-app/**'
+      - '.github/workflows/build-ios.yml'
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios-app
+        run: xcodegen generate
+
+      - name: Build unsigned iOS app
+        working-directory: ios-app
+        run: |
+          xcodebuild \
+            -project YTAudioJam.xcodeproj \
+            -scheme YTAudioJam \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Package IPA
+        working-directory: ios-app
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/YTAudioJam.app Payload/
+          zip -r YTAudioJam.ipa Payload/
+          ls -lh YTAudioJam.ipa
+
+      - name: Upload YTAudioJam.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: YTAudioJam-ipa
+          path: ios-app/YTAudioJam.ipa
+          retention-days: 30

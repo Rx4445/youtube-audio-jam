@@ -1,0 +1,538 @@
+import Foundation
+import Combine
+import CoreMedia
+import AVFoundation
+import MediaPlayer
+import UIKit
+
+@MainActor
+final class AudioJamPlayer: ObservableObject {
+    @Published var currentTrack: TrackInfo?
+    @Published var isPlaying: Bool = false
+    @Published var isLoading: Bool = false
+    @Published var currentTime: Double = 0
+    @Published var duration: Double = 0
+    @Published var speed: Double = 1.0 {
+        didSet {
+            UserDefaults.standard.set(speed, forKey: "ytJamSpeed")
+            if linkSpeedAndPitch && abs(pitch - speed) > 0.0001 {
+                pitch = speed
+            } else {
+                applySpeedAndPitch()
+            }
+        }
+    }
+    @Published var pitch: Double = 1.0 {
+        didSet {
+            UserDefaults.standard.set(pitch, forKey: "ytJamPitch")
+            if linkSpeedAndPitch && abs(speed - pitch) > 0.0001 {
+                speed = pitch
+            } else {
+                applySpeedAndPitch()
+            }
+        }
+    }
+    @Published var linkSpeedAndPitch: Bool = true {
+        didSet {
+            UserDefaults.standard.set(linkSpeedAndPitch, forKey: "ytJamLinked")
+            if linkSpeedAndPitch {
+                pitch = speed
+            }
+        }
+    }
+    @Published var engineModeLabel: String = "Native Varispeed"
+    @Published var statusText: String = "Ready"
+
+    // Mode A: Streaming AVPlayer (instant startup for Varispeed / Speed-only)
+    private var avPlayer: AVPlayer?
+    private var avTimeObserver: Any?
+    private var avEndObserver: Any?
+
+    // Mode B: AVAudioEngine + AVAudioUnitTimePitch (independent Speed & Pitch)
+    private var audioEngine: AVAudioEngine?
+    private var playerNode: AVAudioPlayerNode?
+    private var timePitchUnit: AVAudioUnitTimePitch?
+    private var audioFile: AVAudioFile?
+    private var engineTimer: Timer?
+    private var engineStartSample: AVAudioFramePosition = 0
+    private var engineSampleRate: Double = 48000
+    private var enginePaused: Bool = true
+    private var engineUsingFileId: String?
+    private var localCachedURL: URL?
+
+    private var resolvedStream: ResolvedStream?
+    private var artworkImage: UIImage?
+    private var isSwitchingBackend = false
+    private var segmentToken: Int = 0
+
+    init() {
+        let savedSpeed = UserDefaults.standard.double(forKey: "ytJamSpeed")
+        let savedPitch = UserDefaults.standard.double(forKey: "ytJamPitch")
+        if UserDefaults.standard.object(forKey: "ytJamLinked") != nil {
+            linkSpeedAndPitch = UserDefaults.standard.bool(forKey: "ytJamLinked")
+        }
+        if savedSpeed >= 0.5 && savedSpeed <= 2.0 { speed = savedSpeed }
+        if savedPitch >= 0.5 && savedPitch <= 2.0 { pitch = savedPitch }
+
+        configureAudioSession()
+        configureRemoteCommands()
+        observeAudioNotifications()
+    }
+
+    private func configureAudioSession() {
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .default, options: [])
+            try session.setActive(true)
+        } catch {
+            statusText = "AudioSession error: \(error.localizedDescription)"
+        }
+    }
+
+    private func observeAudioNotifications() {
+        NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notif in
+            guard let self,
+                  let info = notif.userInfo,
+                  let typeVal = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: typeVal) else { return }
+            Task { @MainActor in
+                if type == .began {
+                    self.pause()
+                } else if type == .ended,
+                          let optVal = info[AVAudioSessionInterruptionOptionKey] as? UInt,
+                          AVAudioSession.InterruptionOptions(rawValue: optVal).contains(.shouldResume) {
+                    self.play()
+                }
+            }
+        }
+    }
+
+    private func configureRemoteCommands() {
+        let center = MPRemoteCommandCenter.shared()
+        center.playCommand.isEnabled = true
+        center.playCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.play() }
+            return .success
+        }
+        center.pauseCommand.isEnabled = true
+        center.pauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.pause() }
+            return .success
+        }
+        center.togglePlayPauseCommand.isEnabled = true
+        center.togglePlayPauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.togglePlayPause() }
+            return .success
+        }
+        center.skipForwardCommand.isEnabled = true
+        center.skipForwardCommand.preferredIntervals = [15]
+        center.skipForwardCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.seek(by: 15) }
+            return .success
+        }
+        center.skipBackwardCommand.isEnabled = true
+        center.skipBackwardCommand.preferredIntervals = [15]
+        center.skipBackwardCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.seek(by: -15) }
+            return .success
+        }
+        center.changePlaybackPositionCommand.isEnabled = true
+        center.changePlaybackPositionCommand.addTarget { [weak self] event in
+            guard let posEvent = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+            Task { @MainActor in self?.seek(to: posEvent.positionTime) }
+            return .success
+        }
+    }
+
+    private var needsIndependentPitchEngine: Bool {
+        abs(pitch - 1.0) >= 0.005 && abs(pitch - speed) >= 0.005
+    }
+
+    func load(videoId: String) async {
+        isLoading = true
+        statusText = "Resolving audio..."
+        stopAllBackends()
+        localCachedURL = nil
+        engineUsingFileId = nil
+        artworkImage = nil
+        currentTime = 0
+
+        do {
+            let resolved = try await YouTubeExtractor.shared.resolveStream(videoId: videoId)
+            resolvedStream = resolved
+            currentTrack = resolved.track
+            duration = resolved.durationSeconds
+            fetchArtwork(url: resolved.track.thumbnailURL)
+
+            if needsIndependentPitchEngine {
+                try await startEngineBackend(resolved: resolved, startAt: 0, autoPlay: true)
+            } else {
+                startAVPlayerBackend(resolved: resolved, startAt: 0, autoPlay: true)
+            }
+            isLoading = false
+        } catch {
+            isLoading = false
+            isPlaying = false
+            statusText = error.localizedDescription
+        }
+    }
+
+    private func fetchArtwork(url: URL?) {
+        guard let url else { return }
+        Task {
+            do {
+                let (data, _) = try await URLSession.shared.data(from: url)
+                if let img = UIImage(data: data) {
+                    self.artworkImage = img
+                    self.updateNowPlayingInfo()
+                }
+            } catch {}
+        }
+    }
+
+    // MARK: - Mode A: Native Streaming AVPlayer (Varispeed / Speed-only)
+
+    private func startAVPlayerBackend(resolved: ResolvedStream, startAt: Double, autoPlay: Bool) {
+        stopAVPlayer()
+        stopEngine()
+
+        let headers = ["User-Agent": resolved.userAgent]
+        let asset = AVURLAsset(url: resolved.audioURL, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+        let item = AVPlayerItem(asset: asset)
+        item.audioTimePitchAlgorithm = abs(pitch - 1.0) < 0.005 ? .timeDomain : .varispeed
+
+        let player = AVPlayer(playerItem: item)
+        player.automaticallyWaitsToMinimizeStalling = true
+        avPlayer = player
+
+        engineModeLabel = abs(pitch - 1.0) < 0.005 ? "Native Speed" : "Native Varispeed"
+
+        let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
+        avTimeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+            guard let self else { return }
+            Task { @MainActor in
+                let sec = time.seconds
+                if sec.isFinite { self.currentTime = sec }
+                if let itemDur = self.avPlayer?.currentItem?.duration.seconds, itemDur.isFinite && itemDur > 0 {
+                    self.duration = itemDur
+                }
+                self.updateNowPlayingInfo()
+            }
+        }
+
+        avEndObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.isPlaying = false
+                self?.statusText = "Ended"
+                self?.updateNowPlayingInfo()
+            }
+        }
+
+        if startAt > 0.1 {
+            player.seek(to: CMTime(seconds: startAt, preferredTimescale: 600))
+        }
+        if autoPlay {
+            player.play()
+            player.rate = Float(speed)
+            isPlaying = true
+            statusText = "Playing"
+        } else {
+            isPlaying = false
+            statusText = "Paused"
+        }
+        updateNowPlayingInfo()
+    }
+
+    // MARK: - Mode B: AVAudioEngine + AVAudioUnitTimePitch (Independent Speed & Pitch)
+
+    private func ensureCachedAudioFile(resolved: ResolvedStream) async throws -> URL {
+        if let local = localCachedURL,
+           engineUsingFileId == resolved.track.id,
+           FileManager.default.fileExists(atPath: local.path) {
+            return local
+        }
+
+        statusText = "Buffering for independent pitch..."
+        var req = URLRequest(url: resolved.audioURL)
+        req.setValue(resolved.userAgent, forHTTPHeaderField: "User-Agent")
+
+        let (tempURL, response) = try await URLSession.shared.download(for: req)
+        if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
+            throw YouTubeExtractorError.unplayable("Stream HTTP \(http.statusCode)")
+        }
+
+        let dest = FileManager.default.temporaryDirectory.appendingPathComponent("\(resolved.track.id).m4a")
+        try? FileManager.default.removeItem(at: dest)
+        try FileManager.default.moveItem(at: tempURL, to: dest)
+        localCachedURL = dest
+        engineUsingFileId = resolved.track.id
+        return dest
+    }
+
+    private func startEngineBackend(resolved: ResolvedStream, startAt: Double, autoPlay: Bool) async throws {
+        stopAVPlayer()
+        stopEngine()
+
+        let fileURL = try await ensureCachedAudioFile(resolved: resolved)
+        let file = try AVAudioFile(forReading: fileURL)
+        audioFile = file
+        engineSampleRate = file.processingFormat.sampleRate
+        duration = Double(file.length) / engineSampleRate
+
+        let engine = AVAudioEngine()
+        let node = AVAudioPlayerNode()
+        let timePitch = AVAudioUnitTimePitch()
+        timePitch.rate = Float(speed)
+        timePitch.pitch = Float(1200.0 * log2(max(0.25, pitch)))
+
+        engine.attach(node)
+        engine.attach(timePitch)
+        engine.connect(node, to: timePitch, format: file.processingFormat)
+        engine.connect(timePitch, to: engine.mainMixerNode, format: file.processingFormat)
+
+        try engine.start()
+        audioEngine = engine
+        playerNode = node
+        timePitchUnit = timePitch
+        engineModeLabel = "Independent Pitch"
+
+        scheduleEngineSegment(fromSeconds: startAt, playAfter: autoPlay)
+
+        engineTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            Task { @MainActor in
+                self.refreshEnginePosition()
+            }
+        }
+    }
+
+    private func scheduleEngineSegment(fromSeconds seconds: Double, playAfter: Bool) {
+        guard let node = playerNode, let file = audioFile else { return }
+        node.stop()
+
+        let totalFrames = file.length
+        let clampedSec = max(0, min(seconds, duration))
+        let startFrame = min(totalFrames, AVAudioFramePosition(clampedSec * engineSampleRate))
+        let remaining = AVAudioFrameCount(max(0, totalFrames - startFrame))
+        engineStartSample = startFrame
+        currentTime = Double(startFrame) / engineSampleRate
+
+        guard remaining > 0 else {
+            isPlaying = false
+            enginePaused = true
+            statusText = "Ended"
+            updateNowPlayingInfo()
+            return
+        }
+
+        segmentToken &+= 1
+        let activeToken = segmentToken
+        node.scheduleSegment(file, startingFrame: startFrame, frameCount: remaining, at: nil) { [weak self] in
+            Task { @MainActor in
+                guard let self,
+                      self.segmentToken == activeToken,
+                      !self.enginePaused,
+                      !self.isSwitchingBackend else { return }
+                self.isPlaying = false
+                self.enginePaused = true
+                self.currentTime = self.duration
+                self.statusText = "Ended"
+                self.updateNowPlayingInfo()
+            }
+        }
+
+        if playAfter {
+            if audioEngine?.isRunning == false {
+                try? audioEngine?.start()
+            }
+            node.play()
+            enginePaused = false
+            isPlaying = true
+            statusText = "Playing"
+        } else {
+            enginePaused = true
+            isPlaying = false
+            statusText = "Paused"
+        }
+        updateNowPlayingInfo()
+    }
+
+    private func refreshEnginePosition() {
+        guard let node = playerNode, !enginePaused,
+              let nodeTime = node.lastRenderTime,
+              let playerTime = node.playerTime(forNodeTime: nodeTime) else {
+            return
+        }
+        let pos = Double(engineStartSample + playerTime.sampleTime) / engineSampleRate
+        if pos.isFinite && pos >= 0 {
+            currentTime = min(duration, pos)
+            updateNowPlayingInfo()
+        }
+    }
+
+    // MARK: - Transport & Parameter Updates
+
+    func togglePlayPause() {
+        if isPlaying { pause() } else { play() }
+    }
+
+    func play() {
+        configureAudioSession()
+        if let player = avPlayer {
+            player.play()
+            player.rate = Float(speed)
+            isPlaying = true
+            statusText = "Playing"
+        } else if let node = playerNode {
+            if audioEngine?.isRunning == false {
+                try? audioEngine?.start()
+            }
+            node.play()
+            enginePaused = false
+            isPlaying = true
+            statusText = "Playing"
+        }
+        updateNowPlayingInfo()
+    }
+
+    func pause() {
+        if let player = avPlayer {
+            player.pause()
+            isPlaying = false
+            statusText = "Paused"
+        } else if let node = playerNode {
+            refreshEnginePosition()
+            node.pause()
+            enginePaused = true
+            isPlaying = false
+            statusText = "Paused"
+        }
+        updateNowPlayingInfo()
+    }
+
+    func seek(by delta: Double) {
+        seek(to: currentTime + delta)
+    }
+
+    func seek(to targetSeconds: Double) {
+        let clamped = max(0, min(targetSeconds, duration > 0 ? duration : targetSeconds))
+        currentTime = clamped
+        if let player = avPlayer {
+            player.seek(to: CMTime(seconds: clamped, preferredTimescale: 600))
+        } else if playerNode != nil {
+            scheduleEngineSegment(fromSeconds: clamped, playAfter: isPlaying)
+        }
+        updateNowPlayingInfo()
+    }
+
+    func resetSpeedAndPitch() {
+        speed = 1.0
+        pitch = 1.0
+    }
+
+    private func applySpeedAndPitch() {
+        guard let resolved = resolvedStream, !isSwitchingBackend else {
+            engineModeLabel = needsIndependentPitchEngine
+                ? "Independent Pitch"
+                : (abs(pitch - 1.0) < 0.005 ? "Native Speed" : "Native Varispeed")
+            return
+        }
+
+        let wantEngine = needsIndependentPitchEngine
+
+        if wantEngine && audioEngine == nil {
+            let resumeAt = currentTime
+            let wasPlaying = isPlaying
+            isSwitchingBackend = true
+            Task { @MainActor in
+                defer { self.isSwitchingBackend = false }
+                do {
+                    try await self.startEngineBackend(resolved: resolved, startAt: resumeAt, autoPlay: wasPlaying)
+                } catch {
+                    self.statusText = error.localizedDescription
+                }
+            }
+            return
+        }
+
+        if !wantEngine && avPlayer == nil {
+            let resumeAt = currentTime
+            let wasPlaying = isPlaying
+            isSwitchingBackend = true
+            startAVPlayerBackend(resolved: resolved, startAt: resumeAt, autoPlay: wasPlaying)
+            isSwitchingBackend = false
+            return
+        }
+
+        if let player = avPlayer {
+            let targetAlgo: AVAudioTimePitchAlgorithm = abs(pitch - 1.0) < 0.005 ? .timeDomain : .varispeed
+            if let item = player.currentItem, item.audioTimePitchAlgorithm != targetAlgo {
+                item.audioTimePitchAlgorithm = targetAlgo
+            }
+            engineModeLabel = abs(pitch - 1.0) < 0.005 ? "Native Speed" : "Native Varispeed"
+            if isPlaying {
+                player.rate = Float(speed)
+            }
+        } else if let tp = timePitchUnit {
+            tp.rate = Float(speed)
+            tp.pitch = Float(1200.0 * log2(max(0.25, pitch)))
+            engineModeLabel = "Independent Pitch"
+        }
+        updateNowPlayingInfo()
+    }
+
+    private func updateNowPlayingInfo() {
+        guard let track = currentTrack else { return }
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: track.title,
+            MPMediaItemPropertyArtist: track.channel,
+            MPMediaItemPropertyPlaybackDuration: duration,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? speed : 0.0
+        ]
+        if let img = artworkImage {
+            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
+    private func stopAVPlayer() {
+        if let obs = avTimeObserver, let p = avPlayer {
+            p.removeTimeObserver(obs)
+        }
+        avTimeObserver = nil
+        if let endObs = avEndObserver {
+            NotificationCenter.default.removeObserver(endObs)
+        }
+        avEndObserver = nil
+        avPlayer?.pause()
+        avPlayer = nil
+    }
+
+    private func stopEngine() {
+        segmentToken &+= 1
+        engineTimer?.invalidate()
+        engineTimer = nil
+        enginePaused = true
+        playerNode?.stop()
+        audioEngine?.stop()
+        playerNode = nil
+        timePitchUnit = nil
+        audioEngine = nil
+        audioFile = nil
+    }
+
+    private func stopAllBackends() {
+        stopAVPlayer()
+        stopEngine()
+        isPlaying = false
+    }
+}
