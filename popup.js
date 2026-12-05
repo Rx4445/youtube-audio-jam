@@ -4,51 +4,239 @@ document.addEventListener('DOMContentLoaded', async () => {
   const pitchSlider = document.getElementById('pitch');
   const speedVal = document.getElementById('speedVal');
   const pitchVal = document.getElementById('pitchVal');
+  const resetBtn = document.getElementById('resetBtn');
+  const statusMsg = document.getElementById('statusMsg');
 
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (tab && tab.id) {
-    chrome.runtime.sendMessage({ type: 'CHECK_CAPTURE_STATUS', tabId: tab.id }, (response) => {
+  let isCaptured = false;
+  let lastPreservesPitch = null;
+
+  /**
+   * Computes optimal <video>.preservesPitch and AudioWorklet pitch ratio.
+   * When capture is active and both speed & pitch are adjusted within [0.5x, 2.0x],
+   * disabling preservesPitch avoids double time-stretching (and is bit-exact varispeed when speed == pitch).
+   */
+  function computeAudioRouting(speed, pitch, captureActive) {
+    if (!captureActive || Math.abs(pitch - 1.0) < 1e-4) {
+      return { preservesPitch: true, effectivePitch: 1.0 };
+    }
+    if (Math.abs(speed - 1.0) < 1e-4) {
+      return { preservesPitch: true, effectivePitch: pitch };
+    }
+    const ratio = pitch / speed;
+    if (ratio >= 0.5 && ratio <= 2.0) {
+      return { preservesPitch: false, effectivePitch: ratio };
+    }
+    return { preservesPitch: true, effectivePitch: pitch };
+  }
+
+  function applyVideoSettings(tabId, speed, preservesPitch, updateSpeedRate) {
+    lastPreservesPitch = preservesPitch;
+    return chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      func: (playbackRate, keepPitch, setRate) => {
+        const videos = document.querySelectorAll('video');
+        videos.forEach((video) => {
+          video.preservesPitch = keepPitch;
+          video.webkitPreservesPitch = keepPitch;
+          if (setRate) {
+            video.playbackRate = playbackRate;
+            video.defaultPlaybackRate = playbackRate;
+          }
+        });
+        return videos.length;
+      },
+      args: [speed, preservesPitch, updateSpeedRate]
+    });
+  }
+
+  function sendEffectivePitch(effectivePitch) {
+    chrome.runtime.sendMessage({
+      type: 'SET_PITCH',
+      pitchRatio: effectivePitch,
+      pitchMultiplier: effectivePitch
+    }).catch(() => {});
+  }
+
+  /**
+   * Helper to reliably get the active browser tab the user is viewing.
+   * Checks lastFocusedWindow first, with currentWindow as fallback.
+   */
+  async function getActiveTab() {
+    try {
+      const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+      if (tabs && tabs.length > 0 && tabs[0].id) return tabs[0];
+    } catch (_) {}
+
+    try {
+      const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (tabs && tabs.length > 0 && tabs[0].id) return tabs[0];
+    } catch (_) {}
+
+    return null;
+  }
+
+  // Restore saved slider values from storage
+  chrome.storage.local.get(['speed', 'pitch'], (data) => {
+    if (data.speed !== undefined) {
+      speedSlider.value = data.speed;
+      speedVal.textContent = parseFloat(data.speed).toFixed(2);
+    }
+    if (data.pitch !== undefined) {
+      pitchSlider.value = data.pitch;
+      pitchVal.textContent = parseFloat(data.pitch).toFixed(2);
+    }
+  });
+
+  // Check capture state on popup open
+  const initialTab = await getActiveTab();
+  if (initialTab && initialTab.id) {
+    chrome.runtime.sendMessage({ type: 'CHECK_CAPTURE_STATUS', tabId: initialTab.id }, (response) => {
       if (response && response.isCaptured) {
-        captureBtn.textContent = 'Audio Control Active';
-        captureBtn.disabled = true;
+        setCapturedUI(true);
+      } else {
+        setCapturedUI(false);
       }
     });
   }
 
+  function setCapturedUI(active) {
+    isCaptured = active;
+    if (active) {
+      captureBtn.textContent = 'Disable Audio Control';
+      captureBtn.classList.add('btn-active');
+      statusMsg.textContent = 'Audio capture active on this tab';
+    } else {
+      captureBtn.textContent = 'Enable Audio Control';
+      captureBtn.classList.remove('btn-active');
+      statusMsg.textContent = 'Ready to modulate YouTube audio';
+    }
+  }
+
+  // Speed Slider Handler
   speedSlider.addEventListener('input', async (e) => {
     const rate = parseFloat(e.target.value);
+    const pitch = parseFloat(pitchSlider.value);
     speedVal.textContent = rate.toFixed(2);
+    chrome.storage.local.set({ speed: rate });
 
-    if (tab && tab.id) {
-      chrome.scripting.executeScript({
-        target: { tabId: tab.id },
-        func: (playbackRate) => {
-          const video = document.querySelector('video');
-          if (video) video.playbackRate = playbackRate;
-        },
-        args: [rate]
-      });
+    const tab = await getActiveTab();
+    if (!tab || !tab.id) {
+      console.warn('No active tab detected for speed change.');
+      return;
+    }
+
+    const { preservesPitch, effectivePitch } = computeAudioRouting(rate, pitch, isCaptured);
+    applyVideoSettings(tab.id, rate, preservesPitch, true).then((results) => {
+      const count = results?.[0]?.result || 0;
+      if (count > 0) {
+        statusMsg.textContent = `Speed set to ${rate.toFixed(2)}x (${count} video found)`;
+      }
+    }).catch((err) => {
+      console.error('Speed script injection error:', err);
+      statusMsg.textContent = 'Speed change error: ' + err.message;
+    });
+
+    if (isCaptured) {
+      sendEffectivePitch(effectivePitch);
     }
   });
 
-  pitchSlider.addEventListener('input', (e) => {
+  // Pitch Slider Handler
+  pitchSlider.addEventListener('input', async (e) => {
     const pitchMultiplier = parseFloat(e.target.value);
+    const rate = parseFloat(speedSlider.value);
     pitchVal.textContent = pitchMultiplier.toFixed(2);
+    chrome.storage.local.set({ pitch: pitchMultiplier });
 
-    chrome.runtime.sendMessage({
-      type: 'SET_PITCH',
-      pitchMultiplier: pitchMultiplier
-    });
+    const { preservesPitch, effectivePitch } = computeAudioRouting(rate, pitchMultiplier, isCaptured);
+    if (isCaptured && preservesPitch !== lastPreservesPitch) {
+      const tab = await getActiveTab();
+      if (tab && tab.id) {
+        applyVideoSettings(tab.id, rate, preservesPitch, false).catch(() => {});
+      }
+    }
+
+    sendEffectivePitch(effectivePitch);
+
+    if (isCaptured) {
+      statusMsg.textContent = `Pitch shifted to ${pitchMultiplier.toFixed(2)}x`;
+    }
   });
 
-  captureBtn.addEventListener('click', async () => {
-    if (tab && tab.id && !captureBtn.disabled) {
-      captureBtn.textContent = 'Audio Control Active';
-      captureBtn.disabled = true;
+  // Reset Button Handler
+  resetBtn.addEventListener('click', async () => {
+    speedSlider.value = '1.0';
+    speedVal.textContent = '1.00';
+    pitchSlider.value = '1.0';
+    pitchVal.textContent = '1.00';
 
+    chrome.storage.local.set({ speed: 1.0, pitch: 1.0 });
+
+    const tab = await getActiveTab();
+    if (tab && tab.id) {
+      applyVideoSettings(tab.id, 1.0, true, true).catch(() => {});
+    }
+
+    sendEffectivePitch(1.0);
+
+    statusMsg.textContent = 'Speed and Pitch reset to 1.00x';
+  });
+
+  // Toggle Capture Button Handler
+  captureBtn.addEventListener('click', async () => {
+    const tab = await getActiveTab();
+    if (!tab || !tab.id) {
+      statusMsg.textContent = 'Error: Cannot detect active tab.';
+      return;
+    }
+
+    if (isCaptured) {
+      // Stop capture and restore native speed-only pitch preservation
+      captureBtn.textContent = 'Disabling...';
+      applyVideoSettings(tab.id, parseFloat(speedSlider.value), true, false).catch(() => {});
       chrome.runtime.sendMessage({
-        type: 'START_CAPTURE',
+        type: 'STOP_CAPTURE',
         tabId: tab.id
+      }, () => {
+        setCapturedUI(false);
+      });
+    } else {
+      // Start capture: MUST invoke getMediaStreamId directly within the user gesture click!
+      captureBtn.textContent = 'Activating Audio Control...';
+      statusMsg.textContent = 'Capturing tab audio stream...';
+
+      chrome.tabCapture.getMediaStreamId({ targetTabId: tab.id }, (streamId) => {
+        if (chrome.runtime.lastError || !streamId) {
+          const errorMsg = chrome.runtime.lastError ? chrome.runtime.lastError.message : 'No stream ID generated';
+          console.error('getMediaStreamId failed:', errorMsg);
+          statusMsg.textContent = 'Capture failed: ' + errorMsg;
+          setCapturedUI(false);
+          return;
+        }
+
+        console.log('Obtained stream ID from user gesture:', streamId);
+        statusMsg.textContent = 'Initializing audio engine...';
+
+        // Send stream ID to background coordinator to start offscreen pipeline
+        chrome.runtime.sendMessage({
+          type: 'START_CAPTURE',
+          tabId: tab.id,
+          streamId: streamId
+        }, (response) => {
+          if (response && response.success) {
+            setCapturedUI(true);
+            const rate = parseFloat(speedSlider.value);
+            const pitch = parseFloat(pitchSlider.value);
+            const { preservesPitch, effectivePitch } = computeAudioRouting(rate, pitch, true);
+            applyVideoSettings(tab.id, rate, preservesPitch, true).catch(() => {});
+            sendEffectivePitch(effectivePitch);
+          } else {
+            const err = response?.error || 'Audio setup failed';
+            console.error('Audio capture setup failed:', err);
+            statusMsg.textContent = 'Setup failed: ' + err;
+            setCapturedUI(false);
+          }
+        });
       });
     }
   });

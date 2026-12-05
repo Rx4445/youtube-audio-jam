@@ -1,121 +1,136 @@
-let audioContext;
-let mediaStream;
-let pitchNode;
+let audioContext = null;
+let mediaStream = null;
+let pitchNode = null;
 let globalPitchRatio = 1.0;
 
-function createPitchShifter(ctx) {
-  const bufferSize = 4096;
-  const processor = ctx.createScriptProcessor(bufferSize, 1, 1);
-  processor.pitchRatio = globalPitchRatio; 
+/**
+ * Sets up the Web Audio processing graph with tab audio and AudioWorkletNode.
+ * @param {string} streamId - Chrome tabCapture stream ID.
+ */
+async function setupAudioPipeline(streamId) {
+  // Clean up any existing audio pipeline to avoid leaks
+  await cleanupAudio();
 
-  const ringBuffer = new Float32Array(ctx.sampleRate * 4);
-  let writeCursor = 0;
-  let readCursor1 = 0.0;
-  let readCursor2 = 0.0;
-  let isBuffered = false;
-
-  processor.onaudioprocess = (e) => {
-    const input = e.inputBuffer.getChannelData(0);
-    const output = e.outputBuffer.getChannelData(0);
-    const bufLen = ringBuffer.length;
-    const currentRatio = processor.pitchRatio;
-
-    // 1. Write incoming stream to ring buffer
-    for (let i = 0; i < input.length; i++) {
-      ringBuffer[writeCursor] = input[i];
-      writeCursor = (writeCursor + 1) % bufLen;
-    }
-
-    // 2. Buffer cushion check
-    if (!isBuffered) {
-      if (((writeCursor - Math.floor(readCursor1) + bufLen) % bufLen) > bufferSize * 2) {
-        readCursor1 = writeCursor - bufferSize * 1.5;
-        if (readCursor1 < 0) readCursor1 += bufLen;
-        readCursor2 = (readCursor1 + bufLen / 2) % bufLen;
-        isBuffered = true;
-      } else {
-        output.fill(0);
-        return;
+  // 1. Capture tab audio stream
+  mediaStream = await navigator.mediaDevices.getUserMedia({
+    audio: {
+      mandatory: {
+        chromeMediaSource: 'tab',
+        chromeMediaSourceId: streamId
       }
-    }
+    },
+    video: false
+  });
 
-    if (currentRatio === 1.0) {
-      for (let i = 0; i < output.length; i++) {
-        output[i] = input[i] || 0;
-      }
-      return;
-    }
+  // 2. Initialize AudioContext tuned for smooth, glitch-free playback
+  audioContext = new AudioContext({ latencyHint: 'playback' });
 
-    // 3. Smooth crossfading dual-pointer resampling (eliminates stutters/clicks)
-    const crossfadeWindow = bufferSize / 2;
-    for (let i = 0; i < output.length; i++) {
-      const int1 = Math.floor(readCursor1);
-      const frac1 = readCursor1 - int1;
-      const s1 = ringBuffer[int1 % bufLen] * (1 - frac1) + ringBuffer[(int1 + 1) % bufLen] * frac1;
+  // 3. Load pitch processor worklet module
+  const workletUrl = chrome.runtime.getURL('pitch-processor.js');
+  await audioContext.audioWorklet.addModule(workletUrl);
 
-      const int2 = Math.floor(readCursor2);
-      const frac2 = readCursor2 - int2;
-      const s2 = ringBuffer[int2 % bufLen] * (1 - frac2) + ringBuffer[(int2 + 1) % bufLen] * frac2;
+  // 4. Construct stereo graph: Source -> AudioWorkletNode -> Destination
+  const source = audioContext.createMediaStreamSource(mediaStream);
 
-      // Calculate crossfade weight based on distance from write cursor
-      const distance1 = (writeCursor - int1 + bufLen) % bufLen;
-      let weight1 = 1.0;
-      if (distance1 < crossfadeWindow) {
-        weight1 = distance1 / crossfadeWindow;
-      } else if (distance1 > bufLen - crossfadeWindow) {
-        weight1 = (bufLen - distance1) / crossfadeWindow;
-      }
+  pitchNode = new AudioWorkletNode(audioContext, 'pitch-processor', {
+    numberOfInputs: 1,
+    numberOfOutputs: 1,
+    outputChannelCount: [2],
+    channelCount: 2,
+    channelCountMode: 'explicit',
+    channelInterpretation: 'speakers'
+  });
 
-      output[i] = s1 * weight1 + s2 * (1 - weight1);
+  // Apply current pitch ratio immediately
+  setPitchRatio(globalPitchRatio);
 
-      // Advance read cursors
-      readCursor1 = (readCursor1 + currentRatio) % bufLen;
-      readCursor2 = (readCursor2 + currentRatio) % bufLen;
-    }
-  };
+  source.connect(pitchNode);
+  pitchNode.connect(audioContext.destination);
 
-  return processor;
+  // Ensure AudioContext is active
+  if (audioContext.state === 'suspended') {
+    await audioContext.resume();
+  }
+
+  console.log(`Audio pipeline active (state: ${audioContext.state}, pitch: ${globalPitchRatio}x)`);
 }
 
-chrome.runtime.onMessage.addListener(async (message) => {
+/**
+ * Updates pitch ratio across Worklet port.
+ * @param {number} ratio 
+ */
+function setPitchRatio(ratio) {
+  globalPitchRatio = ratio;
+  if (!pitchNode) return;
+
+  if (pitchNode.port) {
+    pitchNode.port.postMessage({ pitchRatio: ratio });
+  }
+}
+
+/**
+ * Cleanly stops media tracks, disconnects nodes, and closes AudioContext.
+ */
+async function cleanupAudio() {
+  if (mediaStream) {
+    mediaStream.getTracks().forEach((track) => track.stop());
+    mediaStream = null;
+  }
+  if (pitchNode) {
+    try {
+      pitchNode.disconnect();
+    } catch (_) {}
+    pitchNode = null;
+  }
+  if (audioContext) {
+    try {
+      await audioContext.close();
+    } catch (err) {
+      console.warn('Error closing AudioContext:', err);
+    }
+    audioContext = null;
+  }
+}
+
+// Extension message listener for offscreen audio control
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (!message || !message.type) return;
+
   if (message.type === 'INIT_AUDIO') {
     const streamId = message.streamId;
+    if (!streamId) {
+      sendResponse({ success: false, error: 'Missing streamId' });
+      return false;
+    }
 
-    try {
-      if (mediaStream) {
-        mediaStream.getTracks().forEach(track => track.stop());
-      }
-      if (audioContext) {
-        await audioContext.close();
-      }
-
-      mediaStream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          mandatory: {
-            chromeMediaSource: 'tab',
-            chromeMediaSourceId: streamId
-          }
-        },
-        video: false
+    setupAudioPipeline(streamId)
+      .then(() => {
+        sendResponse({ success: true });
+      })
+      .catch((err) => {
+        console.error('setupAudioPipeline failed:', err);
+        sendResponse({ success: false, error: err.message });
       });
 
-      audioContext = new AudioContext();
-      const source = audioContext.createMediaStreamSource(mediaStream);
-
-      pitchNode = createPitchShifter(audioContext);
-      pitchNode.pitchRatio = globalPitchRatio;
-
-      source.connect(pitchNode);
-      pitchNode.connect(audioContext.destination);
-    } catch (err) {
-      console.error('Failed to capture audio stream:', err);
-    }
+    return true; // Keep message channel open for async response
   }
 
   if (message.type === 'SET_PITCH') {
-    globalPitchRatio = message.pitchMultiplier;
-    if (pitchNode) {
-      pitchNode.pitchRatio = message.pitchMultiplier;
+    const ratio = typeof message.pitchRatio === 'number'
+      ? message.pitchRatio
+      : (typeof message.pitchMultiplier === 'number' ? message.pitchMultiplier : null);
+
+    if (ratio !== null) {
+      setPitchRatio(ratio);
+      sendResponse({ success: true });
     }
+    return false;
+  }
+
+  if (message.type === 'STOP_AUDIO') {
+    cleanupAudio().then(() => {
+      sendResponse({ success: true });
+    });
+    return true;
   }
 });

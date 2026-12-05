@@ -5,50 +5,123 @@
   <title>YouTube Audio Jam</title>
   <style>
     body {
-      width: 240px;
-      padding: 12px;
-      font-family: Arial, sans-serif;
+      width: 250px;
+      padding: 14px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      background-color: #000000;
+      color: #ffffff;
+      margin: 0;
+      user-select: none;
+    }
+    h2 {
+      font-size: 15px;
+      margin: 0 0 12px 0;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      color: #ff4e45;
     }
     .control-group {
-      margin-bottom: 12px;
+      margin-bottom: 14px;
     }
-    label {
-      display: block;
+    .slider-header {
+      display: flex;
+      justify-content: space-between;
       font-size: 12px;
-      margin-bottom: 4px;
+      margin-bottom: 5px;
+      color: #ffffff;
+    }
+    .val-badge {
+      font-weight: bold;
+      color: #ffffff;
     }
     input[type="range"] {
       width: 100%;
+      height: 6px;
+      border-radius: 3px;
+      background: #333333;
+      outline: none;
+      -webkit-appearance: none;
+      cursor: pointer;
     }
-    button {
+    input[type="range"]::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      background: #ff4e45;
+      cursor: pointer;
+      box-shadow: 0 0 4px rgba(0,0,0,0.5);
+    }
+    button.btn-primary {
       width: 100%;
-      padding: 8px;
-      background-color: #ff0000;
-      color: white;
+      padding: 9px;
+      background-color: #ff4e45;
+      color: #ffffff;
+      font-weight: 600;
+      font-size: 13px;
       border: none;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: background-color 0.2s;
+    }
+    button.btn-primary:hover {
+      background-color: #e03d35;
+    }
+    button.btn-active {
+      background-color: #2e7d32;
+    }
+    button.btn-active:hover {
+      background-color: #256628;
+    }
+    button.btn-secondary {
+      width: 100%;
+      margin-top: 6px;
+      padding: 6px;
+      background-color: #111111;
+      color: #ffffff;
+      font-size: 11px;
+      border: 1px solid #3d3d3d;
       border-radius: 4px;
       cursor: pointer;
     }
-    button:disabled {
-      background-color: #cccccc;
-      cursor: not-allowed;
+    button.btn-secondary:hover {
+      background-color: #383838;
+      color: #ffffff;
+    }
+    .status-msg {
+      font-size: 11px;
+      color: #ffffff;
+      margin-top: 8px;
+      text-align: center;
     }
   </style>
 </head>
 <body>
+  <h2>🎵 YouTube Audio Jam</h2>
+
   <div class="control-group">
-    <button id="captureBtn">Enable Audio Control</button>
+    <button id="captureBtn" class="btn-primary">Enable Audio Control</button>
   </div>
 
   <div class="control-group">
-    <label for="speed">Speed: <span id="speedVal">1.00</span>x</label>
-    <input type="range" id="speed" min="1.0" max="2.0" step="0.01" value="1.0">
+    <div class="slider-header">
+      <label for="speed">Speed</label>
+      <span class="val-badge"><span id="speedVal">1.00</span>x</span>
+    </div>
+    <input type="range" id="speed" min="0.5" max="2.0" step="0.01" value="1.0">
   </div>
 
   <div class="control-group">
-    <label for="pitch">Pitch: <span id="pitchVal">1.00</span>x</label>
-    <input type="range" id="pitch" min="1.0" max="2.0" step="0.01" value="1.0">
+    <div class="slider-header">
+      <label for="pitch">Pitch</label>
+      <span class="val-badge"><span id="pitchVal">1.00</span>x</span>
+    </div>
+    <input type="range" id="pitch" min="0.5" max="2.0" step="0.01" value="1.0">
   </div>
+
+  <button id="resetBtn" class="btn-secondary">Reset to Normal (1.00x)</button>
+  <div id="statusMsg" class="status-msg">Click Enable to start pitch shifting</div>
 
   <script src="popup.js"></script>
 </body>

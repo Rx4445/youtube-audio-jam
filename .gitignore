@@ -1,0 +1,10 @@
+# Local audio/video test recordings
+*.mp4
+*.wav
+*.m4a
+
+# OS / runtime artifacts
+.DS_Store
+Thumbs.db
+node_modules/
+__pycache__/

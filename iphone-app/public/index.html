@@ -1,0 +1,340 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black">
+  <meta name="theme-color" content="#000000">
+  <title>YouTube Audio Jam</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/icon.svg">
+  <style>
+    :root {
+      color-scheme: dark;
+    }
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
+    body {
+      margin: 0;
+      padding: calc(16px + env(safe-area-inset-top)) 16px calc(24px + env(safe-area-inset-bottom));
+      background: #000000;
+      color: #ffffff;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+      max-width: 540px;
+      margin-inline: auto;
+    }
+    h1 {
+      font-size: 20px;
+      margin: 0 0 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      color: #ffffff;
+    }
+    .brand-dot {
+      color: #ff4e45;
+    }
+    .badge {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 4px 8px;
+      border-radius: 999px;
+      border: 1px solid #333333;
+      color: #ffffff;
+      background: #111111;
+    }
+    .search-row {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+    input[type="text"] {
+      flex: 1;
+      padding: 12px 14px;
+      border-radius: 12px;
+      border: 1px solid #333333;
+      background: #111111;
+      color: #ffffff;
+      font-size: 15px;
+      outline: none;
+    }
+    input[type="text"]::placeholder {
+      color: #999999;
+    }
+    button {
+      border: none;
+      border-radius: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      color: #ffffff;
+      font-size: 14px;
+    }
+    .btn-go {
+      padding: 0 16px;
+      background: #ff4e45;
+    }
+    .card {
+      background: #0c0c0c;
+      border: 1px solid #262626;
+      border-radius: 16px;
+      padding: 14px;
+      margin-bottom: 14px;
+    }
+    .now-playing {
+      display: flex;
+      gap: 12px;
+      align-items: center;
+      margin-bottom: 12px;
+    }
+    .thumb {
+      width: 64px;
+      height: 64px;
+      border-radius: 10px;
+      object-fit: cover;
+      background: #1a1a1a;
+      flex-shrink: 0;
+    }
+    .meta {
+      min-width: 0;
+      flex: 1;
+    }
+    .track-title {
+      font-size: 15px;
+      font-weight: 700;
+      color: #ffffff;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .track-channel {
+      font-size: 13px;
+      color: #cccccc;
+      margin-top: 3px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .scrubber-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      color: #ffffff;
+      margin-bottom: 12px;
+    }
+    .scrubber-row span {
+      font-variant-numeric: tabular-nums;
+      min-width: 38px;
+    }
+    .scrubber-row span:last-child {
+      text-align: right;
+    }
+    input[type="range"] {
+      width: 100%;
+      height: 6px;
+      border-radius: 3px;
+      background: #333333;
+      -webkit-appearance: none;
+      appearance: none;
+      outline: none;
+    }
+    input[type="range"]::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      width: 22px;
+      height: 22px;
+      border-radius: 50%;
+      background: #ff4e45;
+      border: 2px solid #ffffff;
+    }
+    .transport {
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      gap: 14px;
+    }
+    .btn-skip {
+      background: #1a1a1a;
+      border: 1px solid #333333;
+      padding: 10px 14px;
+      font-size: 13px;
+    }
+    .btn-play {
+      background: #ff4e45;
+      padding: 12px 28px;
+      font-size: 15px;
+      border-radius: 999px;
+    }
+    .control-group {
+      margin-bottom: 14px;
+    }
+    .slider-header {
+      display: flex;
+      justify-content: space-between;
+      font-size: 14px;
+      margin-bottom: 8px;
+      color: #ffffff;
+    }
+    .toggle-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+      padding: 10px 12px;
+      background: #111111;
+      border: 1px solid #2a2a2a;
+      border-radius: 12px;
+      font-size: 13px;
+      color: #ffffff;
+    }
+    .toggle-row input {
+      width: 20px;
+      height: 20px;
+      accent-color: #ff4e45;
+    }
+    .presets {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .btn-preset {
+      background: #141414;
+      border: 1px solid #333333;
+      padding: 9px 4px;
+      font-size: 13px;
+    }
+    .btn-reset {
+      width: 100%;
+      padding: 10px;
+      background: #141414;
+      border: 1px solid #333333;
+      font-size: 13px;
+    }
+    .status {
+      font-size: 12px;
+      color: #ffffff;
+      text-align: center;
+      margin-top: 8px;
+      min-height: 16px;
+    }
+    .results-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .result-item {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px;
+      background: #111111;
+      border: 1px solid #262626;
+      border-radius: 12px;
+      text-align: left;
+      width: 100%;
+    }
+    .result-item img {
+      width: 56px;
+      height: 42px;
+      border-radius: 6px;
+      object-fit: cover;
+      flex-shrink: 0;
+    }
+    .result-meta {
+      min-width: 0;
+      flex: 1;
+    }
+    .result-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: #ffffff;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .result-sub {
+      font-size: 11px;
+      color: #cccccc;
+      margin-top: 2px;
+    }
+  </style>
+</head>
+<body>
+  <h1>
+    <span><span class="brand-dot">●</span> YT Audio Jam</span>
+    <span id="engineBadge" class="badge">Native Varispeed</span>
+  </h1>
+
+  <form id="searchForm" class="search-row">
+    <input id="queryInput" type="text" placeholder="Paste YouTube link or search song..." autocomplete="off">
+    <button type="submit" class="btn-go">Go</button>
+  </form>
+
+  <div class="card">
+    <div class="now-playing">
+      <img id="thumbImg" class="thumb" src="/icon.svg" alt="">
+      <div class="meta">
+        <div id="trackTitle" class="track-title">No track loaded</div>
+        <div id="trackChannel" class="track-channel">Paste a YouTube URL or search above</div>
+      </div>
+    </div>
+
+    <div class="scrubber-row">
+      <span id="curTime">0:00</span>
+      <input id="seekBar" type="range" min="0" max="100" step="0.1" value="0">
+      <span id="durTime">0:00</span>
+    </div>
+
+    <div class="transport">
+      <button id="back15Btn" type="button" class="btn-skip">-15s</button>
+      <button id="playBtn" type="button" class="btn-play">Play</button>
+      <button id="fwd15Btn" type="button" class="btn-skip">+15s</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <label class="toggle-row">
+      <span>Link Speed &amp; Pitch (YMusic Varispeed)</span>
+      <input id="linkToggle" type="checkbox" checked>
+    </label>
+
+    <div class="control-group">
+      <div class="slider-header">
+        <label for="speedSlider">Speed</label>
+        <strong><span id="speedVal">1.00</span>x</strong>
+      </div>
+      <input id="speedSlider" type="range" min="0.5" max="2.0" step="0.01" value="1.0">
+    </div>
+
+    <div class="control-group">
+      <div class="slider-header">
+        <label for="pitchSlider">Pitch</label>
+        <strong><span id="pitchVal">1.00</span>x</strong>
+      </div>
+      <input id="pitchSlider" type="range" min="0.5" max="2.0" step="0.01" value="1.0">
+    </div>
+
+    <div class="presets">
+      <button type="button" class="btn-preset" data-speed="0.85" data-pitch="0.85">0.85x</button>
+      <button type="button" class="btn-preset" data-speed="1.00" data-pitch="1.00">1.00x</button>
+      <button type="button" class="btn-preset" data-speed="1.15" data-pitch="1.15">1.15x</button>
+      <button type="button" class="btn-preset" data-speed="1.20" data-pitch="1.20">1.20x</button>
+    </div>
+
+    <button id="resetBtn" type="button" class="btn-reset">Reset Speed &amp; Pitch (1.00x)</button>
+    <div id="statusMsg" class="status">Ready</div>
+  </div>
+
+  <div id="resultsCard" class="card" style="display: none;">
+    <div id="resultsList" class="results-list"></div>
+  </div>
+
+  <audio id="audioPlayer" playsinline preload="auto"></audio>
+  <audio id="bgAnchor" playsinline loop></audio>
+
+  <script src="/app.js"></script>
+</body>
+</html>
