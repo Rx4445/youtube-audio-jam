@@ -47,7 +47,13 @@ async function setupAudioPipeline(streamId) {
   source.connect(pitchNode);
   pitchNode.connect(audioContext.destination);
 
-  // Ensure AudioContext is active
+  // Ensure AudioContext stays active while stream is live
+  audioContext.onstatechange = () => {
+    if (audioContext && mediaStream && audioContext.state === 'suspended') {
+      audioContext.resume().catch(() => {});
+    }
+  };
+
   if (audioContext.state === 'suspended') {
     await audioContext.resume();
   }

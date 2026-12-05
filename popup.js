@@ -29,23 +29,33 @@ document.addEventListener('DOMContentLoaded', async () => {
     return { preservesPitch: true, effectivePitch: pitch };
   }
 
-  function applyVideoSettings(tabId, speed, preservesPitch, updateSpeedRate) {
+  function applyVideoSettings(tabId, speed, preservesPitch, updateSpeedRate, guardActive = isCaptured) {
     lastPreservesPitch = preservesPitch;
     return chrome.scripting.executeScript({
       target: { tabId, allFrames: true },
-      func: (playbackRate, keepPitch, setRate) => {
+      func: (playbackRate, keepPitch, setRate, activeFlag) => {
+        window.__ytAudioJamTarget = {
+          speed: playbackRate,
+          preservesPitch: keepPitch
+        };
+        window.__ytAudioJamActive = activeFlag;
         const videos = document.querySelectorAll('video');
-        videos.forEach((video) => {
-          video.preservesPitch = keepPitch;
-          video.webkitPreservesPitch = keepPitch;
-          if (setRate) {
-            video.playbackRate = playbackRate;
-            video.defaultPlaybackRate = playbackRate;
-          }
-        });
+        window.__ytAudioJamApplying = true;
+        try {
+          videos.forEach((video) => {
+            video.preservesPitch = keepPitch;
+            video.webkitPreservesPitch = keepPitch;
+            if (setRate) {
+              video.playbackRate = playbackRate;
+              video.defaultPlaybackRate = playbackRate;
+            }
+          });
+        } finally {
+          window.__ytAudioJamApplying = false;
+        }
         return videos.length;
       },
-      args: [speed, preservesPitch, updateSpeedRate]
+      args: [speed, preservesPitch, updateSpeedRate, guardActive]
     });
   }
 
@@ -193,7 +203,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (isCaptured) {
       // Stop capture and restore native speed-only pitch preservation
       captureBtn.textContent = 'Disabling...';
-      applyVideoSettings(tab.id, parseFloat(speedSlider.value), true, false).catch(() => {});
+      applyVideoSettings(tab.id, parseFloat(speedSlider.value), true, false, false).catch(() => {});
       chrome.runtime.sendMessage({
         type: 'STOP_CAPTURE',
         tabId: tab.id
