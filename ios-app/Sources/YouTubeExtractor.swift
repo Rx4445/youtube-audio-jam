@@ -1,11 +1,21 @@
 import Foundation
 
-struct TrackInfo: Identifiable, Equatable {
+struct TrackInfo: Identifiable, Equatable, Codable {
     let id: String
     let title: String
     let channel: String
     let durationText: String
     let thumbnailURL: URL?
+}
+
+struct QueueItem: Identifiable, Equatable, Codable {
+    let id: UUID
+    let track: TrackInfo
+
+    init(id: UUID = UUID(), track: TrackInfo) {
+        self.id = id
+        self.track = track
+    }
 }
 
 struct ResolvedStream {

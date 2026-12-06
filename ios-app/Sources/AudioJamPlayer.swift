@@ -42,6 +42,18 @@ final class AudioJamPlayer: ObservableObject {
     }
     @Published var engineModeLabel: String = "Native Speed"
     @Published var statusText: String = "Ready"
+    @Published var queue: [QueueItem] = []
+    @Published var currentQueueIndex: Int? = nil
+
+    var hasNext: Bool {
+        guard let idx = currentQueueIndex else { return false }
+        return idx + 1 < queue.count
+    }
+
+    var hasPrevious: Bool {
+        guard let idx = currentQueueIndex else { return false }
+        return idx > 0
+    }
 
     // Mode A: Streaming AVPlayer (only for very long >20m mixes when independent pitch is not active)
     private var avPlayer: AVPlayer?
@@ -81,6 +93,7 @@ final class AudioJamPlayer: ObservableObject {
         if savedSpeed >= 0.5 && savedSpeed <= 2.0 { speed = savedSpeed }
         if !savedLinked && savedPitch >= 0.5 && savedPitch <= 2.0 { pitch = savedPitch }
 
+        loadSavedQueue()
         configureAudioSession()
         configureRemoteCommands()
         observeAudioNotifications()
@@ -153,6 +166,166 @@ final class AudioJamPlayer: ObservableObject {
             Task { @MainActor in self?.seek(to: posEvent.positionTime) }
             return .success
         }
+        center.nextTrackCommand.isEnabled = hasNext
+        center.nextTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.nextTrack() }
+            return .success
+        }
+        center.previousTrackCommand.isEnabled = hasPrevious
+        center.previousTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.previousTrack() }
+            return .success
+        }
+    }
+
+    // MARK: - Queue Management
+
+    private func saveQueue() {
+        if let encoded = try? JSONEncoder().encode(queue) {
+            UserDefaults.standard.set(encoded, forKey: "ytJamQueue")
+        }
+        if let idx = currentQueueIndex {
+            UserDefaults.standard.set(idx, forKey: "ytJamQueueIdx")
+        } else {
+            UserDefaults.standard.removeObject(forKey: "ytJamQueueIdx")
+        }
+    }
+
+    private func loadSavedQueue() {
+        if let data = UserDefaults.standard.data(forKey: "ytJamQueue"),
+           let decoded = try? JSONDecoder().decode([QueueItem].self, from: data) {
+            queue = decoded
+            if UserDefaults.standard.object(forKey: "ytJamQueueIdx") != nil {
+                let idx = UserDefaults.standard.integer(forKey: "ytJamQueueIdx")
+                if queue.indices.contains(idx) {
+                    currentQueueIndex = idx
+                }
+            }
+        }
+    }
+
+    func enqueue(_ track: TrackInfo) {
+        queue.append(QueueItem(track: track))
+        saveQueue()
+        updateRemoteCommandAvailability()
+        if currentTrack == nil {
+            let targetIdx = queue.count - 1
+            Task { await playQueueItem(at: targetIdx) }
+        } else {
+            statusText = "Added to queue (\(queue.count))"
+        }
+    }
+
+    func enqueueVideoId(_ videoId: String) async {
+        do {
+            let resolved = try await YouTubeExtractor.shared.resolveStream(videoId: videoId)
+            enqueue(resolved.track)
+        } catch {
+            statusText = error.localizedDescription
+        }
+    }
+
+    func playNow(_ track: TrackInfo) {
+        if let idx = currentQueueIndex, queue.indices.contains(idx) {
+            let insertIdx = idx + 1
+            queue.insert(QueueItem(track: track), at: insertIdx)
+            saveQueue()
+            Task { await playQueueItem(at: insertIdx) }
+        } else {
+            queue.append(QueueItem(track: track))
+            let targetIdx = queue.count - 1
+            saveQueue()
+            Task { await playQueueItem(at: targetIdx) }
+        }
+    }
+
+    func playQueueItem(at index: Int) async {
+        guard queue.indices.contains(index) else { return }
+        currentQueueIndex = index
+        saveQueue()
+        updateRemoteCommandAvailability()
+        await load(videoId: queue[index].track.id)
+    }
+
+    func nextTrack() {
+        guard let idx = currentQueueIndex, idx + 1 < queue.count else { return }
+        Task { await playQueueItem(at: idx + 1) }
+    }
+
+    func previousTrack() {
+        if currentTime > 3.0 {
+            seek(to: 0)
+            return
+        }
+        guard let idx = currentQueueIndex, idx > 0 else {
+            seek(to: 0)
+            return
+        }
+        Task { await playQueueItem(at: idx - 1) }
+    }
+
+    func removeFromQueue(at index: Int) {
+        guard queue.indices.contains(index) else { return }
+        queue.remove(at: index)
+        if let active = currentQueueIndex {
+            if active == index {
+                currentQueueIndex = nil
+            } else if index < active {
+                currentQueueIndex = active - 1
+            }
+        }
+        saveQueue()
+        updateRemoteCommandAvailability()
+    }
+
+    func moveQueueItem(at index: Int, offset: Int) {
+        let target = index + offset
+        guard queue.indices.contains(index), queue.indices.contains(target), index != target else { return }
+        queue.swapAt(index, target)
+        if let active = currentQueueIndex {
+            if active == index {
+                currentQueueIndex = target
+            } else if active == target {
+                currentQueueIndex = index
+            }
+        }
+        saveQueue()
+        updateRemoteCommandAvailability()
+    }
+
+    func clearQueue() {
+        queue.removeAll()
+        currentQueueIndex = nil
+        saveQueue()
+        updateRemoteCommandAvailability()
+    }
+
+    private func updateRemoteCommandAvailability() {
+        let center = MPRemoteCommandCenter.shared()
+        center.nextTrackCommand.isEnabled = hasNext
+        center.previousTrackCommand.isEnabled = currentTrack != nil
+    }
+
+    private func handleTrackEnded() {
+        if let idx = currentQueueIndex, idx + 1 < queue.count {
+            Task { await playQueueItem(at: idx + 1) }
+        } else {
+            isPlaying = false
+            enginePaused = true
+            statusText = "Ended"
+            updateNowPlayingInfo()
+        }
+    }
+
+    private func beginBgTask() -> UIBackgroundTaskIdentifier {
+        var bgTask: UIBackgroundTaskIdentifier = .invalid
+        bgTask = UIApplication.shared.beginBackgroundTask(withName: "YTAudioJamNextTrack") {
+            if bgTask != .invalid {
+                UIApplication.shared.endBackgroundTask(bgTask)
+                bgTask = .invalid
+            }
+        }
+        return bgTask
     }
 
     private var needsIndependentPitchEngine: Bool {
@@ -160,6 +333,12 @@ final class AudioJamPlayer: ObservableObject {
     }
 
     func load(videoId: String) async {
+        let bgTask = beginBgTask()
+        defer {
+            if bgTask != .invalid {
+                UIApplication.shared.endBackgroundTask(bgTask)
+            }
+        }
         loadToken &+= 1
         let activeLoad = loadToken
         isLoading = true
@@ -252,9 +431,7 @@ final class AudioJamPlayer: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                self?.isPlaying = false
-                self?.statusText = "Ended"
-                self?.updateNowPlayingInfo()
+                self?.handleTrackEnded()
             }
         }
 
@@ -470,11 +647,8 @@ final class AudioJamPlayer: ObservableObject {
                       self.segmentToken == activeToken,
                       !self.enginePaused,
                       !self.isSwitchingBackend else { return }
-                self.isPlaying = false
-                self.enginePaused = true
                 self.currentTime = self.duration
-                self.statusText = "Ended"
-                self.updateNowPlayingInfo()
+                self.handleTrackEnded()
             }
         }
 
@@ -637,6 +811,7 @@ final class AudioJamPlayer: ObservableObject {
             info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        updateRemoteCommandAvailability()
     }
 
     private func stopAVPlayer() {
