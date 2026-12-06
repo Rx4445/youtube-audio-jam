@@ -34,7 +34,7 @@ final class AudioJamPlayer: ObservableObject {
     }
     @Published var linkSpeedAndPitch: Bool = false {
         didSet {
-            UserDefaults.standard.set(linkSpeedAndPitch, forKey: "ytJamLinked")
+            UserDefaults.standard.set(linkSpeedAndPitch, forKey: "ytJamLinkV2")
             if linkSpeedAndPitch {
                 pitch = speed
             }
@@ -71,8 +71,9 @@ final class AudioJamPlayer: ObservableObject {
     private let longTrackThresholdSeconds: Double = 20 * 60
 
     init() {
-        let savedLinked = UserDefaults.standard.object(forKey: "ytJamLinked") != nil
-            ? UserDefaults.standard.bool(forKey: "ytJamLinked")
+        UserDefaults.standard.removeObject(forKey: "ytJamLinked")
+        let savedLinked = UserDefaults.standard.object(forKey: "ytJamLinkV2") != nil
+            ? UserDefaults.standard.bool(forKey: "ytJamLinkV2")
             : false
         let savedSpeed = UserDefaults.standard.double(forKey: "ytJamSpeed")
         let savedPitch = UserDefaults.standard.double(forKey: "ytJamPitch")

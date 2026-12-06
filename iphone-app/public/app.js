@@ -138,7 +138,7 @@ async function applyAudioSettings() {
   pitchVal.textContent = pitch.toFixed(2);
   localStorage.setItem('ytJamSpeed', String(speed));
   localStorage.setItem('ytJamPitch', String(pitch));
-  localStorage.setItem('ytJamLinked', linkToggle.checked ? '1' : '0');
+  localStorage.setItem('ytJamLinkV2', linkToggle.checked ? '1' : '0');
 
   const { preservesPitch, effectivePitch, mode } = computeRouting(speed, pitch);
   engineBadge.textContent = mode;
@@ -393,7 +393,7 @@ document.addEventListener('visibilitychange', () => {
 (() => {
   const savedSpd = localStorage.getItem('ytJamSpeed');
   const savedPit = localStorage.getItem('ytJamPitch');
-  const savedLink = localStorage.getItem('ytJamLinked');
+  const savedLink = localStorage.getItem('ytJamLinkV2');
   if (savedLink !== null) linkToggle.checked = savedLink === '1';
   if (savedSpd) speedSlider.value = savedSpd;
   if (savedPit) pitchSlider.value = savedPit;
