@@ -226,7 +226,6 @@ struct ContentView: View {
                 ForEach([0.85, 1.00, 1.15, 1.20], id: \.self) { val in
                     Button(action: {
                         player.speed = val
-                        player.pitch = val
                     }) {
                         Text(String(format: "%.2fx", val))
                             .font(.caption.bold())

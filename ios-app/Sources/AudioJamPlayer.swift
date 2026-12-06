@@ -32,7 +32,7 @@ final class AudioJamPlayer: ObservableObject {
             }
         }
     }
-    @Published var linkSpeedAndPitch: Bool = true {
+    @Published var linkSpeedAndPitch: Bool = false {
         didSet {
             UserDefaults.standard.set(linkSpeedAndPitch, forKey: "ytJamLinked")
             if linkSpeedAndPitch {
@@ -66,13 +66,14 @@ final class AudioJamPlayer: ObservableObject {
     private var segmentToken: Int = 0
 
     init() {
+        let savedLinked = UserDefaults.standard.object(forKey: "ytJamLinked") != nil
+            ? UserDefaults.standard.bool(forKey: "ytJamLinked")
+            : false
         let savedSpeed = UserDefaults.standard.double(forKey: "ytJamSpeed")
         let savedPitch = UserDefaults.standard.double(forKey: "ytJamPitch")
-        if UserDefaults.standard.object(forKey: "ytJamLinked") != nil {
-            linkSpeedAndPitch = UserDefaults.standard.bool(forKey: "ytJamLinked")
-        }
+        linkSpeedAndPitch = savedLinked
         if savedSpeed >= 0.5 && savedSpeed <= 2.0 { speed = savedSpeed }
-        if savedPitch >= 0.5 && savedPitch <= 2.0 { pitch = savedPitch }
+        if !savedLinked && savedPitch >= 0.5 && savedPitch <= 2.0 { pitch = savedPitch }
 
         configureAudioSession()
         configureRemoteCommands()
@@ -203,7 +204,7 @@ final class AudioJamPlayer: ObservableObject {
         let headers = ["User-Agent": resolved.userAgent]
         let asset = AVURLAsset(url: resolved.audioURL, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
         let item = AVPlayerItem(asset: asset)
-        item.audioTimePitchAlgorithm = abs(pitch - 1.0) < 0.005 ? .timeDomain : .varispeed
+        item.audioTimePitchAlgorithm = abs(pitch - 1.0) < 0.005 ? .spectral : .varispeed
 
         let player = AVPlayer(playerItem: item)
         player.automaticallyWaitsToMinimizeStalling = true
@@ -449,13 +450,21 @@ final class AudioJamPlayer: ObservableObject {
         let wantEngine = needsIndependentPitchEngine
 
         if wantEngine && audioEngine == nil {
-            let resumeAt = currentTime
+            let fallbackAt = currentTime
             let wasPlaying = isPlaying
             isSwitchingBackend = true
             Task { @MainActor in
                 defer { self.isSwitchingBackend = false }
                 do {
-                    try await self.startEngineBackend(resolved: resolved, startAt: resumeAt, autoPlay: wasPlaying)
+                    _ = try await self.ensureCachedAudioFile(resolved: resolved)
+                    guard self.needsIndependentPitchEngine else {
+                        self.isSwitchingBackend = false
+                        self.applySpeedAndPitch()
+                        return
+                    }
+                    let liveTime = self.avPlayer?.currentTime().seconds
+                    let resumeAt = (liveTime != nil && liveTime!.isFinite) ? liveTime! : fallbackAt
+                    try await self.startEngineBackend(resolved: resolved, startAt: resumeAt, autoPlay: self.avPlayer != nil ? self.isPlaying : wasPlaying)
                 } catch {
                     self.statusText = error.localizedDescription
                 }
@@ -473,7 +482,7 @@ final class AudioJamPlayer: ObservableObject {
         }
 
         if let player = avPlayer {
-            let targetAlgo: AVAudioTimePitchAlgorithm = abs(pitch - 1.0) < 0.005 ? .timeDomain : .varispeed
+            let targetAlgo: AVAudioTimePitchAlgorithm = abs(pitch - 1.0) < 0.005 ? .spectral : .varispeed
             if let item = player.currentItem, item.audioTimePitchAlgorithm != targetAlgo {
                 item.audioTimePitchAlgorithm = targetAlgo
             }

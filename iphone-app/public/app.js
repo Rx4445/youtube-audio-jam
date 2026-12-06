@@ -370,7 +370,9 @@ linkToggle.addEventListener('change', () => {
 document.querySelectorAll('.btn-preset').forEach((btn) => {
   btn.addEventListener('click', () => {
     speedSlider.value = btn.dataset.speed;
-    pitchSlider.value = btn.dataset.pitch;
+    if (linkToggle.checked) {
+      pitchSlider.value = btn.dataset.pitch;
+    }
     applyAudioSettings();
   });
 });
