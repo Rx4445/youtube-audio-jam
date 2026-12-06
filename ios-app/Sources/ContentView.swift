@@ -7,6 +7,8 @@ struct ContentView: View {
     @State private var isSearching: Bool = false
     @State private var isScrubbing: Bool = false
     @State private var scrubValue: Double = 0
+    @State private var joinCodeInput: String = ""
+    @State private var copiedCode: Bool = false
 
     private let accentRed = Color(red: 1.0, green: 0.306, blue: 0.271)
 
@@ -17,6 +19,7 @@ struct ContentView: View {
             ScrollView {
                 VStack(spacing: 14) {
                     headerView
+                    jamCard
                     searchBarView
                     nowPlayingCard
                     controlsCard
@@ -56,6 +59,119 @@ struct ContentView: View {
                 )
                 .clipShape(Capsule())
         }
+    }
+
+    private var jamCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                HStack(spacing: 6) {
+                    Image(systemName: "dot.radiowaves.left.and.right")
+                        .foregroundColor(player.jam.role == .none ? Color(white: 0.7) : accentRed)
+                    Text("Jam Session")
+                        .font(.caption.bold())
+                        .foregroundColor(.white)
+                }
+                Spacer()
+                Text(player.jam.connectionStatus)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundColor(player.jam.role == .none ? Color(white: 0.7) : .white)
+            }
+
+            if player.jam.role == .none {
+                HStack(spacing: 8) {
+                    Button(action: { player.startHostingJam() }) {
+                        Text("Host Jam")
+                            .font(.caption.bold())
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(accentRed)
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+
+                    TextField(
+                        "",
+                        text: $joinCodeInput,
+                        prompt: Text("Room code")
+                            .foregroundColor(Color(white: 0.6))
+                    )
+                    .textInputAutocapitalization(.characters)
+                    .autocorrectionDisabled(true)
+                    .padding(9)
+                    .font(.caption.monospaced().bold())
+                    .foregroundColor(.white)
+                    .background(Color(white: 0.08))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color(white: 0.24), lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                    Button(action: {
+                        let code = joinCodeInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !code.isEmpty {
+                            player.joinJam(code: code)
+                        }
+                    }) {
+                        Text("Join")
+                            .font(.caption.bold())
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(Color(white: 0.16))
+                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color(white: 0.30), lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+                }
+            } else {
+                HStack(spacing: 8) {
+                    Text(player.jam.roomCode)
+                        .font(.subheadline.monospaced().bold())
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Color(white: 0.12))
+                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(accentRed, lineWidth: 1))
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                    Button(action: {
+                        UIPasteboard.general.string = player.jam.roomCode
+                        copiedCode = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                            copiedCode = false
+                        }
+                    }) {
+                        Text(copiedCode ? "Copied!" : "Copy Code")
+                            .font(.caption.bold())
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(Color(white: 0.14))
+                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color(white: 0.28), lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+
+                    Spacer()
+
+                    Button(action: { player.leaveOrEndJam() }) {
+                        Text(player.jam.role == .host ? "End Jam" : "Leave")
+                            .font(.caption.bold())
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(accentRed)
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+                }
+
+                if player.jam.role == .guest {
+                    Text("Synced to Host playback, Speed & Pitch. You can still + Queue songs!")
+                        .font(.caption2)
+                        .foregroundColor(Color(white: 0.78))
+                }
+            }
+        }
+        .padding(12)
+        .background(Color(white: 0.05))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(player.jam.role == .none ? Color(white: 0.18) : accentRed, lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 16))
     }
 
     private var searchBarView: some View {

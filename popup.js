@@ -6,6 +6,15 @@ document.addEventListener('DOMContentLoaded', async () => {
   const pitchVal = document.getElementById('pitchVal');
   const resetBtn = document.getElementById('resetBtn');
   const statusMsg = document.getElementById('statusMsg');
+  const jamStatus = document.getElementById('jamStatus');
+  const jamIdleRow = document.getElementById('jamIdleRow');
+  const jamActiveRow = document.getElementById('jamActiveRow');
+  const jamHostBtn = document.getElementById('jamHostBtn');
+  const jamCodeInput = document.getElementById('jamCodeInput');
+  const jamJoinBtn = document.getElementById('jamJoinBtn');
+  const jamCodeBadge = document.getElementById('jamCodeBadge');
+  const jamCopyBtn = document.getElementById('jamCopyBtn');
+  const jamLeaveBtn = document.getElementById('jamLeaveBtn');
 
   let isCaptured = false;
   let lastPreservesPitch = null;
@@ -148,6 +157,8 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     if (isCaptured) {
       sendEffectivePitch(effectivePitch);
+    } else {
+      chrome.runtime.sendMessage({ type: 'JAM_SYNC_NOW' }).catch(() => {});
     }
   });
 
@@ -188,6 +199,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     sendEffectivePitch(1.0);
+    chrome.runtime.sendMessage({ type: 'JAM_SYNC_NOW' }).catch(() => {});
 
     statusMsg.textContent = 'Speed and Pitch reset to 1.00x';
   });
@@ -249,5 +261,47 @@ document.addEventListener('DOMContentLoaded', async () => {
         });
       });
     }
+  });
+
+  function renderJamUI(info) {
+    if (!info || info.role === 'none') {
+      jamStatus.textContent = info?.status || 'Offline';
+      jamIdleRow.style.display = 'flex';
+      jamActiveRow.style.display = 'none';
+    } else {
+      jamStatus.textContent = info.status || (info.role === 'host' ? 'Hosting' : 'Synced');
+      jamCodeBadge.textContent = info.roomCode || '------';
+      jamLeaveBtn.textContent = info.role === 'host' ? 'End' : 'Leave';
+      jamIdleRow.style.display = 'none';
+      jamActiveRow.style.display = 'flex';
+    }
+  }
+
+  chrome.runtime.sendMessage({ type: 'JAM_STATUS' }, (res) => renderJamUI(res));
+  const jamPoll = setInterval(() => {
+    chrome.runtime.sendMessage({ type: 'JAM_STATUS' }, (res) => renderJamUI(res));
+  }, 1200);
+  window.addEventListener('unload', () => clearInterval(jamPoll));
+
+  jamHostBtn.addEventListener('click', async () => {
+    const tab = await getActiveTab();
+    chrome.runtime.sendMessage({ type: 'JAM_HOST', tabId: tab?.id }, (res) => renderJamUI(res));
+  });
+
+  jamJoinBtn.addEventListener('click', async () => {
+    const code = jamCodeInput.value.trim().toUpperCase();
+    if (!code) return;
+    const tab = await getActiveTab();
+    chrome.runtime.sendMessage({ type: 'JAM_JOIN', tabId: tab?.id, code }, (res) => renderJamUI(res));
+  });
+
+  jamLeaveBtn.addEventListener('click', () => {
+    chrome.runtime.sendMessage({ type: 'JAM_LEAVE' }, (res) => renderJamUI(res));
+  });
+
+  jamCopyBtn.addEventListener('click', () => {
+    navigator.clipboard?.writeText(jamCodeBadge.textContent || '').catch(() => {});
+    jamCopyBtn.textContent = 'Copied!';
+    setTimeout(() => { jamCopyBtn.textContent = 'Copy'; }, 1200);
   });
 });

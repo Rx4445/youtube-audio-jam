@@ -45,6 +45,8 @@ final class AudioJamPlayer: ObservableObject {
     @Published var queue: [QueueItem] = []
     @Published var currentQueueIndex: Int? = nil
 
+    let jam = JamSyncManager()
+
     var hasNext: Bool {
         guard let idx = currentQueueIndex else { return false }
         return idx + 1 < queue.count
@@ -80,6 +82,15 @@ final class AudioJamPlayer: ObservableObject {
     private var segmentToken: Int = 0
     private var loadToken: Int = 0
 
+    private var jamSeq: Int = 0
+    private var lastSyncHostId: String = ""
+    private var lastSyncSeq: Int = -1
+    private var latestRemoteState: JamSyncState?
+    private var isApplyingRemoteSync = false
+    private var hostHeartbeatTimer: Timer?
+    private var sliderPublishWorkItem: DispatchWorkItem?
+    private var jamForwardCancellable: AnyCancellable?
+
     private let longTrackThresholdSeconds: Double = 20 * 60
 
     init() {
@@ -97,6 +108,22 @@ final class AudioJamPlayer: ObservableObject {
         configureAudioSession()
         configureRemoteCommands()
         observeAudioNotifications()
+        configureJamBindings()
+    }
+
+    private func configureJamBindings() {
+        jamForwardCancellable = jam.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+        jam.onRemoteState = { [weak self] state in
+            self?.applyRemoteSyncState(state)
+        }
+        jam.onGuestEnqueue = { [weak self] track in
+            self?.enqueue(track)
+        }
+        jam.onHostEnded = { [weak self] in
+            self?.statusText = "Host ended the Jam"
+        }
     }
 
     private func configureAudioSession() {
@@ -205,6 +232,11 @@ final class AudioJamPlayer: ObservableObject {
     }
 
     func enqueue(_ track: TrackInfo) {
+        if jam.role == .guest {
+            jam.sendGuestEnqueue(track)
+            statusText = "Sent to Jam queue"
+            return
+        }
         queue.append(QueueItem(track: track))
         saveQueue()
         updateRemoteCommandAvailability()
@@ -213,6 +245,7 @@ final class AudioJamPlayer: ObservableObject {
             Task { await playQueueItem(at: targetIdx) }
         } else {
             statusText = "Added to queue (\(queue.count))"
+            broadcastHostState(immediate: true)
         }
     }
 
@@ -226,6 +259,11 @@ final class AudioJamPlayer: ObservableObject {
     }
 
     func playNow(_ track: TrackInfo) {
+        if jam.role == .guest {
+            jam.sendGuestEnqueue(track)
+            statusText = "Requested in Jam queue"
+            return
+        }
         if let idx = currentQueueIndex, queue.indices.contains(idx) {
             let insertIdx = idx + 1
             queue.insert(QueueItem(track: track), at: insertIdx)
@@ -276,6 +314,7 @@ final class AudioJamPlayer: ObservableObject {
         }
         saveQueue()
         updateRemoteCommandAvailability()
+        broadcastHostState(immediate: true)
     }
 
     func moveQueueItem(at index: Int, offset: Int) {
@@ -291,6 +330,7 @@ final class AudioJamPlayer: ObservableObject {
         }
         saveQueue()
         updateRemoteCommandAvailability()
+        broadcastHostState(immediate: true)
     }
 
     func clearQueue() {
@@ -298,6 +338,141 @@ final class AudioJamPlayer: ObservableObject {
         currentQueueIndex = nil
         saveQueue()
         updateRemoteCommandAvailability()
+        broadcastHostState(immediate: true)
+    }
+
+    // MARK: - Jam Sync Coordination
+
+    func startHostingJam() {
+        lastSyncHostId = ""
+        lastSyncSeq = -1
+        jam.startHosting()
+        hostHeartbeatTimer?.invalidate()
+        hostHeartbeatTimer = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.jam.role == .host, self.isPlaying else { return }
+                self.broadcastHostState(immediate: true)
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+            self?.broadcastHostState(immediate: true)
+        }
+    }
+
+    func joinJam(code: String) {
+        hostHeartbeatTimer?.invalidate()
+        hostHeartbeatTimer = nil
+        lastSyncHostId = ""
+        lastSyncSeq = -1
+        latestRemoteState = nil
+        jam.joinRoom(code: code)
+    }
+
+    func leaveOrEndJam() {
+        hostHeartbeatTimer?.invalidate()
+        hostHeartbeatTimer = nil
+        sliderPublishWorkItem?.cancel()
+        sliderPublishWorkItem = nil
+        lastSyncHostId = ""
+        lastSyncSeq = -1
+        latestRemoteState = nil
+        jam.leaveOrEnd()
+    }
+
+    private func broadcastHostState(immediate: Bool) {
+        guard jam.role == .host, !isApplyingRemoteSync else { return }
+        sliderPublishWorkItem?.cancel()
+
+        let sendBlock = { [weak self] in
+            guard let self, self.jam.role == .host else { return }
+            self.jamSeq &+= 1
+            let state = JamSyncState(
+                hostId: self.jam.clientId,
+                seq: self.jamSeq,
+                videoId: self.currentTrack?.id,
+                title: self.currentTrack?.title,
+                channel: self.currentTrack?.channel,
+                durationText: self.currentTrack?.durationText,
+                thumbnailURL: self.currentTrack?.thumbnailURL?.absoluteString,
+                queue: self.queue,
+                currentQueueIndex: self.currentQueueIndex,
+                isPlaying: self.isPlaying,
+                position: self.currentTime,
+                sentAtMs: JamSyncManager.nowMs(),
+                speed: self.speed,
+                pitch: self.pitch,
+                ended: false
+            )
+            self.jam.publishState(state)
+        }
+
+        if immediate {
+            sendBlock()
+        } else {
+            let item = DispatchWorkItem(block: sendBlock)
+            sliderPublishWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: item)
+        }
+    }
+
+    private func computeTargetPosition(for state: JamSyncState) -> Double {
+        let hostNowMs = Double(JamSyncManager.nowMs()) + jam.clockOffsetMs
+        let elapsedSec = state.isPlaying ? max(0, (hostNowMs - Double(state.sentAtMs)) / 1000.0) * state.speed : 0
+        return max(0, state.position + elapsedSec)
+    }
+
+    private func applyRemoteSyncState(_ state: JamSyncState) {
+        guard jam.role == .guest else { return }
+        if state.hostId != lastSyncHostId {
+            lastSyncHostId = state.hostId
+            lastSyncSeq = -1
+        }
+        guard state.seq > lastSyncSeq else { return }
+        lastSyncSeq = state.seq
+        latestRemoteState = state
+
+        isApplyingRemoteSync = true
+        defer { isApplyingRemoteSync = false }
+
+        if abs(speed - state.speed) > 0.004 {
+            speed = state.speed
+        }
+        if abs(pitch - state.pitch) > 0.004 {
+            pitch = state.pitch
+        }
+        if queue != state.queue {
+            queue = state.queue
+            saveQueue()
+        }
+        if currentQueueIndex != state.currentQueueIndex {
+            currentQueueIndex = state.currentQueueIndex
+            saveQueue()
+        }
+
+        guard let targetVideoId = state.videoId, !targetVideoId.isEmpty else {
+            if isPlaying { pause() }
+            return
+        }
+
+        if currentTrack?.id != targetVideoId {
+            Task {
+                await self.load(videoId: targetVideoId, followSync: true)
+            }
+            return
+        }
+
+        if isLoading { return }
+
+        let targetPos = computeTargetPosition(for: state)
+        if state.isPlaying && !isPlaying {
+            play()
+        } else if !state.isPlaying && isPlaying {
+            pause()
+        }
+
+        if abs(currentTime - targetPos) > 0.45 {
+            seek(to: targetPos)
+        }
     }
 
     private func updateRemoteCommandAvailability() {
@@ -307,6 +482,13 @@ final class AudioJamPlayer: ObservableObject {
     }
 
     private func handleTrackEnded() {
+        if jam.role == .guest {
+            isPlaying = false
+            enginePaused = true
+            statusText = "Waiting for Jam host..."
+            updateNowPlayingInfo()
+            return
+        }
         if let idx = currentQueueIndex, idx + 1 < queue.count {
             Task { await playQueueItem(at: idx + 1) }
         } else {
@@ -314,6 +496,7 @@ final class AudioJamPlayer: ObservableObject {
             enginePaused = true
             statusText = "Ended"
             updateNowPlayingInfo()
+            broadcastHostState(immediate: true)
         }
     }
 
@@ -332,7 +515,7 @@ final class AudioJamPlayer: ObservableObject {
         abs(pitch - 1.0) >= 0.005 && abs(pitch - speed) >= 0.005
     }
 
-    func load(videoId: String) async {
+    func load(videoId: String, followSync: Bool = false) async {
         let bgTask = beginBgTask()
         defer {
             if bgTask != .invalid {
@@ -359,12 +542,35 @@ final class AudioJamPlayer: ObservableObject {
 
             let isVeryLong = resolved.durationSeconds > longTrackThresholdSeconds
             if !isVeryLong || needsIndependentPitchEngine {
-                try await startEngineBackend(resolved: resolved, startAt: 0, autoPlay: true)
+                _ = try await ensureCachedAudioFile(resolved: resolved)
+                guard loadToken == activeLoad else { return }
+                let initialPos: Double
+                let shouldPlay: Bool
+                if followSync, let latest = latestRemoteState, latest.videoId == videoId {
+                    initialPos = min(resolved.durationSeconds, computeTargetPosition(for: latest))
+                    shouldPlay = latest.isPlaying
+                } else {
+                    initialPos = 0
+                    shouldPlay = true
+                }
+                try await startEngineBackend(resolved: resolved, startAt: initialPos, autoPlay: shouldPlay)
             } else {
-                startAVPlayerBackend(resolved: resolved, startAt: 0, autoPlay: true)
+                let initialPos: Double
+                let shouldPlay: Bool
+                if followSync, let latest = latestRemoteState, latest.videoId == videoId {
+                    initialPos = min(resolved.durationSeconds, computeTargetPosition(for: latest))
+                    shouldPlay = latest.isPlaying
+                } else {
+                    initialPos = 0
+                    shouldPlay = true
+                }
+                startAVPlayerBackend(resolved: resolved, startAt: initialPos, autoPlay: shouldPlay)
             }
             guard loadToken == activeLoad else { return }
             isLoading = false
+            if !followSync {
+                broadcastHostState(immediate: true)
+            }
         } catch {
             guard loadToken == activeLoad else { return }
             isLoading = false
@@ -704,6 +910,7 @@ final class AudioJamPlayer: ObservableObject {
             statusText = "Playing"
         }
         updateNowPlayingInfo()
+        broadcastHostState(immediate: true)
     }
 
     func pause() {
@@ -719,6 +926,7 @@ final class AudioJamPlayer: ObservableObject {
             statusText = "Paused"
         }
         updateNowPlayingInfo()
+        broadcastHostState(immediate: true)
     }
 
     func seek(by delta: Double) {
@@ -734,6 +942,7 @@ final class AudioJamPlayer: ObservableObject {
             scheduleEngineSegment(fromSeconds: clamped, playAfter: isPlaying)
         }
         updateNowPlayingInfo()
+        broadcastHostState(immediate: true)
     }
 
     func resetSpeedAndPitch() {
@@ -753,6 +962,7 @@ final class AudioJamPlayer: ObservableObject {
         if audioEngine != nil {
             updateEngineUnits()
             updateNowPlayingInfo()
+            broadcastHostState(immediate: false)
             return
         }
 
@@ -796,6 +1006,7 @@ final class AudioJamPlayer: ObservableObject {
             engineModeLabel = abs(pitch - 1.0) < 0.005 ? "Native Speed" : "Native Varispeed"
         }
         updateNowPlayingInfo()
+        broadcastHostState(immediate: false)
     }
 
     private func updateNowPlayingInfo() {

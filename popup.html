@@ -95,6 +95,69 @@
       margin-top: 8px;
       text-align: center;
     }
+    .jam-box {
+      margin-top: 12px;
+      padding: 10px;
+      background-color: #0d0d0d;
+      border: 1px solid #2a2a2a;
+      border-radius: 8px;
+    }
+    .jam-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12px;
+      font-weight: 600;
+      margin-bottom: 8px;
+      color: #ffffff;
+    }
+    .jam-row {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }
+    .jam-input {
+      flex: 1;
+      min-width: 0;
+      padding: 6px 8px;
+      background: #1a1a1a;
+      color: #ffffff;
+      border: 1px solid #3d3d3d;
+      border-radius: 4px;
+      font-size: 12px;
+      text-transform: uppercase;
+      outline: none;
+    }
+    .jam-btn {
+      padding: 6px 10px;
+      background: #ff4e45;
+      color: #ffffff;
+      border: none;
+      border-radius: 4px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .jam-btn-sec {
+      padding: 6px 10px;
+      background: #1f1f1f;
+      color: #ffffff;
+      border: 1px solid #3d3d3d;
+      border-radius: 4px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .jam-code {
+      font-family: monospace;
+      font-size: 13px;
+      font-weight: bold;
+      padding: 4px 8px;
+      background: #1a1a1a;
+      border: 1px solid #ff4e45;
+      border-radius: 4px;
+      color: #ffffff;
+    }
   </style>
 </head>
 <body>
@@ -122,6 +185,23 @@
 
   <button id="resetBtn" class="btn-secondary">Reset to Normal (1.00x)</button>
   <div id="statusMsg" class="status-msg">Click Enable to start pitch shifting</div>
+
+  <div class="jam-box">
+    <div class="jam-header">
+      <span>Jam Session</span>
+      <span id="jamStatus">Offline</span>
+    </div>
+    <div id="jamIdleRow" class="jam-row">
+      <button id="jamHostBtn" type="button" class="jam-btn">Host</button>
+      <input id="jamCodeInput" type="text" class="jam-input" placeholder="Room code" maxlength="8">
+      <button id="jamJoinBtn" type="button" class="jam-btn-sec">Join</button>
+    </div>
+    <div id="jamActiveRow" class="jam-row" style="display: none;">
+      <span id="jamCodeBadge" class="jam-code">------</span>
+      <button id="jamCopyBtn" type="button" class="jam-btn-sec">Copy</button>
+      <button id="jamLeaveBtn" type="button" class="jam-btn" style="margin-left: auto;">Leave</button>
+    </div>
+  </div>
 
   <script src="popup.js"></script>
 </body>

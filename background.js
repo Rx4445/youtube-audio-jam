@@ -1,6 +1,169 @@
+importScripts('jam-sync.js');
+
 // Track tabs that currently have active audio capture (mirrored in chrome.storage.session for SW restarts)
 const capturedTabs = new Set();
 let tabsLoadedPromise = null;
+
+// Jam Room synchronization state
+const jamClient = new JamMqttClient();
+let jamTabId = null;
+let jamSeq = 0;
+let jamHeartbeatTimer = null;
+let jamQueue = [];
+let jamQueueIdx = null;
+let lastHostSnapshotKey = '';
+let lastGuestHostId = '';
+let lastGuestSeq = -1;
+let pendingGuestState = null;
+
+function extractYouTubeIdFromUrl(urlStr) {
+  try {
+    const u = new URL(urlStr);
+    if (u.hostname === 'youtu.be') return u.pathname.slice(1).split('/')[0] || null;
+    const v = u.searchParams.get('v');
+    if (v) return v;
+  } catch (_) {}
+  return null;
+}
+
+async function readTabVideoState(tabId) {
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    const videoId = extractYouTubeIdFromUrl(tab.url || '');
+    const results = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: () => {
+        const v = document.querySelector('video');
+        if (!v) return null;
+        return {
+          currentTime: v.currentTime || 0,
+          isPlaying: !v.paused && !v.ended,
+          title: document.title.replace(/ - YouTube$/, '')
+        };
+      }
+    });
+    const info = results?.[0]?.result;
+    if (!videoId || !info) return null;
+    return {
+      videoId,
+      title: info.title || 'YouTube',
+      channel: 'YouTube',
+      currentTime: info.currentTime,
+      isPlaying: info.isPlaying
+    };
+  } catch (_) {
+    return null;
+  }
+}
+
+async function publishChromeHostState(force = false) {
+  if (jamClient.role !== 'host' || !jamTabId) return;
+  const vState = await readTabVideoState(jamTabId);
+  if (!vState) return;
+
+  const stored = await chrome.storage.local.get(['speed', 'pitch']);
+  const speed = typeof stored.speed === 'number' ? stored.speed : 1.0;
+  const pitch = typeof stored.pitch === 'number' ? stored.pitch : 1.0;
+
+  const key = `${vState.videoId}|${vState.isPlaying}|${speed.toFixed(2)}|${pitch.toFixed(2)}`;
+  if (!force && !vState.isPlaying && key === lastHostSnapshotKey) return;
+  lastHostSnapshotKey = key;
+
+  jamSeq += 1;
+  jamClient.publishState({
+    hostId: jamClient.clientId,
+    seq: jamSeq,
+    videoId: vState.videoId,
+    title: vState.title,
+    channel: vState.channel,
+    durationText: '',
+    thumbnailURL: `https://i.ytimg.com/vi/${vState.videoId}/hqdefault.jpg`,
+    queue: jamQueue,
+    currentQueueIndex: jamQueueIdx,
+    isPlaying: vState.isPlaying,
+    position: vState.currentTime,
+    sentAtMs: Date.now(),
+    speed,
+    pitch,
+    ended: false
+  });
+}
+
+async function applyGuestJamState(state, bypassSeqCheck = false) {
+  if (jamClient.role !== 'guest' || !jamTabId) return;
+  if (state.hostId !== lastGuestHostId) {
+    lastGuestHostId = state.hostId;
+    lastGuestSeq = -1;
+  }
+  if (!bypassSeqCheck && typeof state.seq === 'number' && state.seq <= lastGuestSeq) return;
+  lastGuestSeq = state.seq || 0;
+  pendingGuestState = state;
+
+  const speed = typeof state.speed === 'number' ? state.speed : 1.0;
+  const pitch = typeof state.pitch === 'number' ? state.pitch : 1.0;
+  await chrome.storage.local.set({ speed, pitch });
+
+  await ensureCapturedTabsLoaded();
+  const isCaptured = capturedTabs.has(jamTabId);
+  const { preservesPitch, effectivePitch } = computeAudioRouting(speed, pitch, isCaptured);
+  if (isCaptured) {
+    await syncVideoGuard(jamTabId, speed, preservesPitch, true);
+    chrome.runtime.sendMessage({
+      type: 'SET_PITCH',
+      pitchRatio: effectivePitch,
+      pitchMultiplier: effectivePitch,
+      fromBackground: true
+    }).catch(() => {});
+  } else {
+    // Even without tabCapture, apply varispeed when speed==pitch or speed alone
+    const uncapturedKeepPitch = Math.abs(pitch - speed) >= 0.005 || Math.abs(pitch - 1.0) < 0.005;
+    await syncVideoGuard(jamTabId, speed, uncapturedKeepPitch, true);
+  }
+
+  if (!state.videoId) return;
+
+  try {
+    const tab = await chrome.tabs.get(jamTabId);
+    const curId = extractYouTubeIdFromUrl(tab.url || '');
+    if (curId !== state.videoId) {
+      await chrome.tabs.update(jamTabId, { url: `https://www.youtube.com/watch?v=${state.videoId}` });
+      return;
+    }
+
+    const hostNowMs = Date.now() + jamClient.clockOffsetMs;
+    const elapsedSec = state.isPlaying ? Math.max(0, (hostNowMs - state.sentAtMs) / 1000) * speed : 0;
+    const targetPos = Math.max(0, (state.position || 0) + elapsedSec);
+
+    await chrome.scripting.executeScript({
+      target: { tabId: jamTabId },
+      func: (pos, shouldPlay) => {
+        const v = document.querySelector('video');
+        if (!v) return;
+        if (Math.abs(v.currentTime - pos) > 0.65) {
+          v.currentTime = pos;
+        }
+        if (shouldPlay && v.paused) {
+          v.play().catch(() => {});
+        } else if (!shouldPlay && !v.paused) {
+          v.pause();
+        }
+      },
+      args: [targetPos, !!state.isPlaying]
+    });
+  } catch (_) {}
+}
+
+jamClient.onState = (state) => {
+  applyGuestJamState(state);
+};
+jamClient.onGuestEnqueue = (track) => {
+  if (!track || !track.id) return;
+  jamQueue.push({ id: crypto.randomUUID(), track });
+  publishChromeHostState(true);
+};
+jamClient.onHostEnded = () => {
+  pendingGuestState = null;
+};
 
 async function ensureCapturedTabsLoaded() {
   if (!tabsLoadedPromise) {
@@ -234,6 +397,56 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         pitchMultiplier: message.pitchMultiplier ?? message.pitchRatio,
         fromBackground: true
       }).catch(() => {});
+      if (jamClient.role === 'host') {
+        setTimeout(() => publishChromeHostState(true), 50);
+      }
+    }
+    return false;
+  }
+
+  if (message.type === 'JAM_HOST') {
+    jamTabId = message.tabId || jamTabId;
+    jamSeq = 0;
+    jamQueue = [];
+    jamQueueIdx = null;
+    lastHostSnapshotKey = '';
+    const code = jamClient.startHosting();
+    clearInterval(jamHeartbeatTimer);
+    jamHeartbeatTimer = setInterval(() => publishChromeHostState(false), 3000);
+    setTimeout(() => publishChromeHostState(true), 600);
+    sendResponse({ role: jamClient.role, roomCode: code, status: jamClient.status });
+    return false;
+  }
+
+  if (message.type === 'JAM_JOIN') {
+    jamTabId = message.tabId || jamTabId;
+    lastGuestHostId = '';
+    lastGuestSeq = -1;
+    pendingGuestState = null;
+    clearInterval(jamHeartbeatTimer);
+    jamHeartbeatTimer = null;
+    jamClient.joinRoom(message.code);
+    sendResponse({ role: jamClient.role, roomCode: jamClient.roomCode, status: jamClient.status });
+    return false;
+  }
+
+  if (message.type === 'JAM_LEAVE') {
+    clearInterval(jamHeartbeatTimer);
+    jamHeartbeatTimer = null;
+    pendingGuestState = null;
+    jamClient.leaveOrEnd();
+    sendResponse({ role: jamClient.role, roomCode: '', status: jamClient.status });
+    return false;
+  }
+
+  if (message.type === 'JAM_STATUS') {
+    sendResponse({ role: jamClient.role, roomCode: jamClient.roomCode, status: jamClient.status });
+    return false;
+  }
+
+  if (message.type === 'JAM_SYNC_NOW') {
+    if (jamClient.role === 'host') {
+      publishChromeHostState(true);
     }
     return false;
   }
@@ -245,6 +458,12 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   ensureCapturedTabsLoaded().then(() => {
     if (capturedTabs.has(tabId)) {
       syncCapturedTabFromStorage(tabId);
+    }
+    if (jamClient.role === 'guest' && jamTabId === tabId && pendingGuestState && changeInfo.status === 'complete') {
+      const st = pendingGuestState;
+      setTimeout(() => applyGuestJamState(st, true), 500);
+    } else if (jamClient.role === 'host' && jamTabId === tabId) {
+      setTimeout(() => publishChromeHostState(true), 800);
     }
   });
 });
