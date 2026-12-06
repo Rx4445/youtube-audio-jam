@@ -13,6 +13,7 @@ struct ResolvedStream {
     let audioURL: URL
     let userAgent: String
     let durationSeconds: Double
+    let contentLength: Int64
 }
 
 enum YouTubeExtractorError: LocalizedError {
@@ -238,7 +239,7 @@ final class YouTubeExtractor {
         }
 
         // Prefer highest-bitrate audio/mp4 (AAC-LC) direct URL for native iOS playback
-        let mp4Audios: [(url: URL, bitrate: Int)] = adaptive.compactMap { fmt in
+        let mp4Audios: [(url: URL, bitrate: Int, contentLength: Int64)] = adaptive.compactMap { fmt in
             guard let mime = fmt["mimeType"] as? String,
                   mime.lowercased().hasPrefix("audio/mp4"),
                   let urlStr = fmt["url"] as? String,
@@ -246,7 +247,9 @@ final class YouTubeExtractor {
                 return nil
             }
             let bitrate = (fmt["averageBitrate"] as? Int) ?? (fmt["bitrate"] as? Int) ?? 0
-            return (streamURL, bitrate)
+            let clenStr = fmt["contentLength"] as? String
+            let clen = clenStr.flatMap { Int64($0) } ?? (fmt["contentLength"] as? Int64) ?? 0
+            return (streamURL, bitrate, clen)
         }.sorted { $0.bitrate > $1.bitrate }
 
         guard let best = mp4Audios.first else {
@@ -265,7 +268,8 @@ final class YouTubeExtractor {
             track: track,
             audioURL: best.url,
             userAgent: profile.userAgent,
-            durationSeconds: durationSeconds
+            durationSeconds: durationSeconds,
+            contentLength: best.contentLength
         )
     }
 

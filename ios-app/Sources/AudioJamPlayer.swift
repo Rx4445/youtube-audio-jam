@@ -66,6 +66,7 @@ final class AudioJamPlayer: ObservableObject {
     private var artworkImage: UIImage?
     private var isSwitchingBackend = false
     private var segmentToken: Int = 0
+    private var loadToken: Int = 0
 
     private let longTrackThresholdSeconds: Double = 20 * 60
 
@@ -158,6 +159,8 @@ final class AudioJamPlayer: ObservableObject {
     }
 
     func load(videoId: String) async {
+        loadToken &+= 1
+        let activeLoad = loadToken
         isLoading = true
         statusText = "Resolving audio..."
         stopAllBackends()
@@ -168,6 +171,7 @@ final class AudioJamPlayer: ObservableObject {
 
         do {
             let resolved = try await YouTubeExtractor.shared.resolveStream(videoId: videoId)
+            guard loadToken == activeLoad else { return }
             resolvedStream = resolved
             currentTrack = resolved.track
             duration = resolved.durationSeconds
@@ -179,8 +183,10 @@ final class AudioJamPlayer: ObservableObject {
             } else {
                 startAVPlayerBackend(resolved: resolved, startAt: 0, autoPlay: true)
             }
+            guard loadToken == activeLoad else { return }
             isLoading = false
         } catch {
+            guard loadToken == activeLoad else { return }
             isLoading = false
             isPlaying = false
             statusText = error.localizedDescription
@@ -268,6 +274,38 @@ final class AudioJamPlayer: ObservableObject {
 
     // MARK: - Mode B: Unified AVAudioEngine (Live Real-Time Speed & Pitch)
 
+    private func probeTotalLength(resolved: ResolvedStream) async throws -> Int64 {
+        if resolved.contentLength > 0 { return resolved.contentLength }
+        var req = URLRequest(url: resolved.audioURL)
+        req.setValue(resolved.userAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+        let (_, response) = try await URLSession.shared.data(for: req)
+        if let http = response as? HTTPURLResponse {
+            if let rangeHeader = http.value(forHTTPHeaderField: "Content-Range"),
+               let slashIdx = rangeHeader.lastIndex(of: "/") {
+                let totalStr = String(rangeHeader[rangeHeader.index(after: slashIdx)...])
+                if let total = Int64(totalStr), total > 0 {
+                    return total
+                }
+            }
+            if http.expectedContentLength > 1 {
+                return http.expectedContentLength
+            }
+        }
+        return 0
+    }
+
+    nonisolated private static func fetchRangeChunk(url: URL, userAgent: String, start: Int64, end: Int64) async throws -> Data {
+        var req = URLRequest(url: url)
+        req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
+        let (data, response) = try await URLSession.shared.data(for: req)
+        if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
+            throw YouTubeExtractorError.unplayable("Stream HTTP \(http.statusCode)")
+        }
+        return data
+    }
+
     private func ensureCachedAudioFile(resolved: ResolvedStream) async throws -> URL {
         if let local = localCachedURL,
            engineUsingFileId == resolved.track.id,
@@ -276,17 +314,70 @@ final class AudioJamPlayer: ObservableObject {
         }
 
         statusText = "Buffering audio..."
-        var req = URLRequest(url: resolved.audioURL)
-        req.setValue(resolved.userAgent, forHTTPHeaderField: "User-Agent")
-
-        let (tempURL, response) = try await URLSession.shared.download(for: req)
-        if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
-            throw YouTubeExtractorError.unplayable("Stream HTTP \(http.statusCode)")
-        }
-
         let dest = FileManager.default.temporaryDirectory.appendingPathComponent("\(resolved.track.id).m4a")
         try? FileManager.default.removeItem(at: dest)
-        try FileManager.default.moveItem(at: tempURL, to: dest)
+
+        let totalBytes = try await probeTotalLength(resolved: resolved)
+        if totalBytes <= 0 {
+            var req = URLRequest(url: resolved.audioURL)
+            req.setValue(resolved.userAgent, forHTTPHeaderField: "User-Agent")
+            let (tempURL, response) = try await URLSession.shared.download(for: req)
+            if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
+                throw YouTubeExtractorError.unplayable("Stream HTTP \(http.statusCode)")
+            }
+            try FileManager.default.moveItem(at: tempURL, to: dest)
+            localCachedURL = dest
+            engineUsingFileId = resolved.track.id
+            return dest
+        }
+
+        // Download in 512 KB HTTP Range chunks (bypasses googlevideo single-GET 35 KB/s throttling)
+        FileManager.default.createFile(atPath: dest.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: dest)
+        defer { try? handle.close() }
+
+        let chunkSize: Int64 = 524_288
+        var ranges: [(Int64, Int64)] = []
+        var pos: Int64 = 0
+        while pos < totalBytes {
+            let end = min(totalBytes - 1, pos + chunkSize - 1)
+            ranges.append((pos, end))
+            pos += chunkSize
+        }
+
+        var nextIndex = 0
+        var downloadedBytes: Int64 = 0
+        let maxConcurrency = 4
+
+        try await withThrowingTaskGroup(of: (Int64, Data).self) { group in
+            let initialCount = min(maxConcurrency, ranges.count)
+            for _ in 0..<initialCount {
+                let (s, e) = ranges[nextIndex]
+                nextIndex += 1
+                group.addTask {
+                    let chunk = try await Self.fetchRangeChunk(url: resolved.audioURL, userAgent: resolved.userAgent, start: s, end: e)
+                    return (s, chunk)
+                }
+            }
+
+            while let (offset, data) = try await group.next() {
+                try handle.seek(toOffset: UInt64(offset))
+                try handle.write(contentsOf: data)
+                downloadedBytes += Int64(data.count)
+                let pct = min(100, Int((Double(downloadedBytes) / Double(totalBytes)) * 100.0))
+                statusText = "Buffering \(pct)%..."
+
+                if nextIndex < ranges.count {
+                    let (s, e) = ranges[nextIndex]
+                    nextIndex += 1
+                    group.addTask {
+                        let chunk = try await Self.fetchRangeChunk(url: resolved.audioURL, userAgent: resolved.userAgent, start: s, end: e)
+                        return (s, chunk)
+                    }
+                }
+            }
+        }
+
         localCachedURL = dest
         engineUsingFileId = resolved.track.id
         return dest
