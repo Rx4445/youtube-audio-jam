@@ -40,17 +40,19 @@ final class AudioJamPlayer: ObservableObject {
             }
         }
     }
-    @Published var engineModeLabel: String = "Native Varispeed"
+    @Published var engineModeLabel: String = "Native Speed"
     @Published var statusText: String = "Ready"
 
-    // Mode A: Streaming AVPlayer (instant startup for Varispeed / Speed-only)
+    // Mode A: Streaming AVPlayer (only for very long >20m mixes when independent pitch is not active)
     private var avPlayer: AVPlayer?
     private var avTimeObserver: Any?
     private var avEndObserver: Any?
+    private var avStatusObserver: NSKeyValueObservation?
 
-    // Mode B: AVAudioEngine + AVAudioUnitTimePitch (independent Speed & Pitch)
+    // Mode B: Unified AVAudioEngine (AVAudioPlayerNode -> AVAudioUnitVarispeed -> AVAudioUnitTimePitch)
     private var audioEngine: AVAudioEngine?
     private var playerNode: AVAudioPlayerNode?
+    private var varispeedUnit: AVAudioUnitVarispeed?
     private var timePitchUnit: AVAudioUnitTimePitch?
     private var audioFile: AVAudioFile?
     private var engineTimer: Timer?
@@ -64,6 +66,8 @@ final class AudioJamPlayer: ObservableObject {
     private var artworkImage: UIImage?
     private var isSwitchingBackend = false
     private var segmentToken: Int = 0
+
+    private let longTrackThresholdSeconds: Double = 20 * 60
 
     init() {
         let savedLinked = UserDefaults.standard.object(forKey: "ytJamLinked") != nil
@@ -169,7 +173,8 @@ final class AudioJamPlayer: ObservableObject {
             duration = resolved.durationSeconds
             fetchArtwork(url: resolved.track.thumbnailURL)
 
-            if needsIndependentPitchEngine {
+            let isVeryLong = resolved.durationSeconds > longTrackThresholdSeconds
+            if !isVeryLong || needsIndependentPitchEngine {
                 try await startEngineBackend(resolved: resolved, startAt: 0, autoPlay: true)
             } else {
                 startAVPlayerBackend(resolved: resolved, startAt: 0, autoPlay: true)
@@ -195,7 +200,7 @@ final class AudioJamPlayer: ObservableObject {
         }
     }
 
-    // MARK: - Mode A: Native Streaming AVPlayer (Varispeed / Speed-only)
+    // MARK: - Mode A: Streaming AVPlayer (Long >20m mixes when independent pitch is not active)
 
     private func startAVPlayerBackend(resolved: ResolvedStream, startAt: Double, autoPlay: Bool) {
         stopAVPlayer()
@@ -211,6 +216,15 @@ final class AudioJamPlayer: ObservableObject {
         avPlayer = player
 
         engineModeLabel = abs(pitch - 1.0) < 0.005 ? "Native Speed" : "Native Varispeed"
+
+        avStatusObserver = item.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
+            guard let self else { return }
+            Task { @MainActor in
+                if observedItem.status == .readyToPlay, self.isPlaying, let p = self.avPlayer {
+                    p.rate = Float(self.speed)
+                }
+            }
+        }
 
         let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
         avTimeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
@@ -252,7 +266,7 @@ final class AudioJamPlayer: ObservableObject {
         updateNowPlayingInfo()
     }
 
-    // MARK: - Mode B: AVAudioEngine + AVAudioUnitTimePitch (Independent Speed & Pitch)
+    // MARK: - Mode B: Unified AVAudioEngine (Live Real-Time Speed & Pitch)
 
     private func ensureCachedAudioFile(resolved: ResolvedStream) async throws -> URL {
         if let local = localCachedURL,
@@ -261,7 +275,7 @@ final class AudioJamPlayer: ObservableObject {
             return local
         }
 
-        statusText = "Buffering for independent pitch..."
+        statusText = "Buffering audio..."
         var req = URLRequest(url: resolved.audioURL)
         req.setValue(resolved.userAgent, forHTTPHeaderField: "User-Agent")
 
@@ -290,20 +304,23 @@ final class AudioJamPlayer: ObservableObject {
 
         let engine = AVAudioEngine()
         let node = AVAudioPlayerNode()
+        let varispeed = AVAudioUnitVarispeed()
         let timePitch = AVAudioUnitTimePitch()
-        timePitch.rate = Float(speed)
-        timePitch.pitch = Float(1200.0 * log2(max(0.25, pitch)))
 
         engine.attach(node)
+        engine.attach(varispeed)
         engine.attach(timePitch)
-        engine.connect(node, to: timePitch, format: file.processingFormat)
+        engine.connect(node, to: varispeed, format: file.processingFormat)
+        engine.connect(varispeed, to: timePitch, format: file.processingFormat)
         engine.connect(timePitch, to: engine.mainMixerNode, format: file.processingFormat)
 
-        try engine.start()
         audioEngine = engine
         playerNode = node
+        varispeedUnit = varispeed
         timePitchUnit = timePitch
-        engineModeLabel = "Independent Pitch"
+
+        updateEngineUnits()
+        try engine.start()
 
         scheduleEngineSegment(fromSeconds: startAt, playAfter: autoPlay)
 
@@ -312,6 +329,25 @@ final class AudioJamPlayer: ObservableObject {
             Task { @MainActor in
                 self.refreshEnginePosition()
             }
+        }
+    }
+
+    private func updateEngineUnits() {
+        guard let vs = varispeedUnit, let tp = timePitchUnit else { return }
+        if abs(pitch - speed) < 0.005 && abs(pitch - 1.0) >= 0.005 {
+            vs.rate = Float(speed)
+            vs.bypass = false
+            tp.rate = 1.0
+            tp.pitch = 0.0
+            tp.bypass = true
+            engineModeLabel = "Native Varispeed"
+        } else {
+            vs.rate = 1.0
+            vs.bypass = true
+            tp.rate = Float(speed)
+            tp.pitch = Float(1200.0 * log2(max(0.25, pitch)))
+            tp.bypass = abs(speed - 1.0) < 0.005 && abs(pitch - 1.0) < 0.005
+            engineModeLabel = abs(pitch - 1.0) < 0.005 ? "Native Speed" : "Independent Pitch"
         }
     }
 
@@ -441,15 +477,21 @@ final class AudioJamPlayer: ObservableObject {
 
     private func applySpeedAndPitch() {
         guard let resolved = resolvedStream, !isSwitchingBackend else {
-            engineModeLabel = needsIndependentPitchEngine
-                ? "Independent Pitch"
-                : (abs(pitch - 1.0) < 0.005 ? "Native Speed" : "Native Varispeed")
+            engineModeLabel = (abs(pitch - speed) < 0.005 && abs(pitch - 1.0) >= 0.005)
+                ? "Native Varispeed"
+                : (abs(pitch - 1.0) < 0.005 ? "Native Speed" : "Independent Pitch")
             return
         }
 
-        let wantEngine = needsIndependentPitchEngine
+        // If AVAudioEngine is active, keep using it for instantaneous real-time updates
+        if audioEngine != nil {
+            updateEngineUnits()
+            updateNowPlayingInfo()
+            return
+        }
 
-        if wantEngine && audioEngine == nil {
+        // Long >20m track currently streaming via AVPlayer
+        if needsIndependentPitchEngine {
             let fallbackAt = currentTime
             let wasPlaying = isPlaying
             isSwitchingBackend = true
@@ -472,28 +514,20 @@ final class AudioJamPlayer: ObservableObject {
             return
         }
 
-        if !wantEngine && avPlayer == nil {
-            let resumeAt = currentTime
-            let wasPlaying = isPlaying
-            isSwitchingBackend = true
-            startAVPlayerBackend(resolved: resolved, startAt: resumeAt, autoPlay: wasPlaying)
-            isSwitchingBackend = false
-            return
-        }
-
         if let player = avPlayer {
             let targetAlgo: AVAudioTimePitchAlgorithm = abs(pitch - 1.0) < 0.005 ? .spectral : .varispeed
             if let item = player.currentItem, item.audioTimePitchAlgorithm != targetAlgo {
+                let wasPlaying = isPlaying
+                if wasPlaying { player.pause() }
                 item.audioTimePitchAlgorithm = targetAlgo
-            }
-            engineModeLabel = abs(pitch - 1.0) < 0.005 ? "Native Speed" : "Native Varispeed"
-            if isPlaying {
+                if wasPlaying {
+                    player.play()
+                    player.rate = Float(speed)
+                }
+            } else if isPlaying {
                 player.rate = Float(speed)
             }
-        } else if let tp = timePitchUnit {
-            tp.rate = Float(speed)
-            tp.pitch = Float(1200.0 * log2(max(0.25, pitch)))
-            engineModeLabel = "Independent Pitch"
+            engineModeLabel = abs(pitch - 1.0) < 0.005 ? "Native Speed" : "Native Varispeed"
         }
         updateNowPlayingInfo()
     }
@@ -514,6 +548,8 @@ final class AudioJamPlayer: ObservableObject {
     }
 
     private func stopAVPlayer() {
+        avStatusObserver?.invalidate()
+        avStatusObserver = nil
         if let obs = avTimeObserver, let p = avPlayer {
             p.removeTimeObserver(obs)
         }
@@ -534,6 +570,7 @@ final class AudioJamPlayer: ObservableObject {
         playerNode?.stop()
         audioEngine?.stop()
         playerNode = nil
+        varispeedUnit = nil
         timePitchUnit = nil
         audioEngine = nil
         audioFile = nil
